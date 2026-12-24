@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   workflow_dispatch:
 
 jobs:
@@ -17,7 +17,7 @@ jobs:
       - name: Build APK (aapt2 + javac + d8 + apksigner, no Gradle)
         env:
           VERSION_CODE: ${{ github.run_number }}
-          VERSION_NAME: 1.0.${{ github.run_number }}
+          VERSION_NAME: 2.0.${{ github.run_number }}
         run: bash android/build.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -32,6 +32,33 @@ jobs:
       - name: Build EXE (built-in .NET Framework csc)
         shell: cmd
         run: windows\build.bat
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build test tools
+        shell: cmd
+        run: |
+          call tools\test.bat build || exit /b 1
+          set SRC=android\src\com\phonetopc\audiobridge
+          javac -source 8 -target 8 -encoding UTF-8 -Xlint:-options -d tools\out\java %SRC%\Link.java %SRC%\Pairing.java %SRC%\PcLink.java tools\InteropPhone.java
+      - name: Test the link (phone app code against PC app code, self-test, audio quality)
+        shell: bash
+        run: |
+          cd tools/out
+          ./linktest.exe selftest > selftest.txt & SELF=$!
+          ./sim.exe 45 5 100 300 > sim.txt & SIM=$!
+          ./linktest.exe serve 47999 40 > serve.txt & SERVE=$!
+          sleep 2
+          OK=0
+          java -Dfile.encoding=UTF-8 -cp java com.phonetopc.audiobridge.InteropPhone 47999 12 > phone.txt || OK=1
+          wait $SERVE || OK=1
+          wait $SELF || OK=1
+          wait $SIM || OK=1
+          cat phone.txt serve.txt selftest.txt sim.txt
+          # both sides must have shown the same pairing code
+          [ "$(grep ^CODE phone.txt | tr -d '\r')" = "$(grep ^CODE serve.txt | tr -d '\r')" ] || OK=1
+          exit $OK
       - uses: actions/upload-artifact@v4
         with:
           name: AudioBridge-windows
@@ -40,7 +67,7 @@ jobs:
 
   release:
     needs: [android, windows]
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

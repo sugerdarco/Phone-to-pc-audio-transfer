@@ -12,7 +12,8 @@ if not exist "%CSC%" (
 if not exist out mkdir out
 "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /warn:4 ^
   /win32icon:app.ico /win32manifest:app.manifest ^
-  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
+  /codepage:65001 /r:System.dll /r:System.Core.dll /r:System.Security.dll ^
+  /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   /out:out\AudioBridge.exe *.cs
 if errorlevel 1 exit /b 1
 echo Built %cd%\out\AudioBridge.exe

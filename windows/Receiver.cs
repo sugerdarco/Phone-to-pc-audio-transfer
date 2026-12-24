@@ -1,15 +1,10 @@
-// UDP receiver + music-grade jitter buffer.
-//
-// Wire protocol, UDP port 45999, integers little-endian:
-//   phone -> PC  "PAU2" | uint32 seq | chunk[seq] | chunk[seq - 8]
-//                chunk = 480 bytes PCM s16le 48 kHz stereo (2.5 ms); the second chunk is a
-//                redundant copy of audio sent 20 ms earlier (instant repair of single losses).
-//   PC -> phone  "PAUN" | uint16 count | count x uint32 seq   resend request for missing packets
-//   PC -> phone  "PAUK"                                        keep-alive ("PC is receiving")
-//   discovery    phone sends "PAUD" (broadcast); PC replies "PAUH" + UTF-8 computer name
+// UDP receiver + music-grade jitter buffer. The packet formats are described in Link.cs.
+// Each audio packet carries 2.5 ms of 48 kHz stereo s16le PCM plus a copy of the audio from 20 ms
+// earlier, which repairs single losses at once; anything else missing is requested again.
 //
 // Works the same over Wi-Fi, phone hotspot, or USB tethering (a network over the cable).
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -149,11 +144,6 @@ namespace AudioBridge
             lock (gate) return highest < 0 ? seq : highest + unchecked((int)(seq - (uint)highest));
         }
 
-        public bool IsFarBehind(long seq)
-        {
-            lock (gate) return highest >= 0 && seq < highest - 1000;
-        }
-
         public void Push(long seq, byte[] buf, int mainOffset, int redundantOffset)
         {
             lock (gate)
@@ -250,6 +240,13 @@ namespace AudioBridge
 
                 // --- drift control (once per block) ---
                 long lag = LagFrames();
+                if (blocksSincePrime == 0 && lag > targetFrames + SampleRate / 50)
+                {
+                    // Audio piled up while the sound device was opening. Nothing has been heard yet,
+                    // so start at the right delay instead of jumping later.
+                    Prime(highest - targetFrames / ChunkFrames);
+                    lag = LagFrames();
+                }
                 avgLag = avgLag < 0 ? lag : avgLag + (lag - avgLag) * 0.003;      // ~6 s smoothing
                 double errSec = (avgLag - targetFrames) / SampleRate;
                 double want = 1.0 + Math.Max(-MaxDeviation, Math.Min(MaxDeviation, errSec * 0.004)); // gentle: smooth pitch matters more than exact delay
@@ -378,33 +375,84 @@ namespace AudioBridge
         }
     }
 
+    /// <summary>UDP side: finds out which packets are genuine, answers searches and pairing, asks for resends.</summary>
     internal sealed class AudioReceiver : IDisposable
     {
-        public const int Port = 45999;
+        public const int DefaultPort = 45999;
+        public enum MediaKey { PlayPause = 1, Next = 2, Previous = 3 }
+
         private const int SIO_UDP_CONNRESET = -1744830452;
-        private const int PacketBytes = 8 + 2 * JitterBuffer.ChunkBytes;
+        private const int StaleMs = 1000;                   // silence after which a stream counts as interrupted
 
         private readonly JitterBuffer buffer;
+        private readonly byte[] pcId;
+        private readonly Dictionary<ulong, PairedPhone> phones = new Dictionary<ulong, PairedPhone>();
         private Socket udp;
         private Thread thread, nackThread;
         private volatile bool running;
         private volatile IPEndPoint sender;
-        private int lastPacketTick;
+        private volatile PairedPhone current;
+        private volatile int lastPacketTick;
+        private volatile int strangerTick;
+        private volatile bool strangerSeen;
 
-        public long Packets;
+        public readonly int Port;
+        public readonly PairingHost Pairing;
+        public long Packets, Rejected;
         public volatile string Error;
 
-        public AudioReceiver(JitterBuffer buffer) { this.buffer = buffer; }
+        /// <summary>A phone was paired or started a new session: save it. Fires on the network thread.</summary>
+        public event Action<PairedPhone> PhoneChanged;
+
+        public AudioReceiver(JitterBuffer buffer, byte[] pcId, int port)
+        {
+            this.buffer = buffer;
+            this.pcId = pcId;
+            Port = port;
+            Pairing = new PairingHost(pcId, Environment.MachineName);
+            Pairing.Paired += delegate(PairedPhone p) { AddPhone(p); Changed(p); };
+        }
+
+        public void AddPhone(PairedPhone p) { lock (phones) phones[p.IdNumber] = p; }
+
+        public int PhoneCount { get { lock (phones) return phones.Count; } }
+
+        public void ForgetPhones()
+        {
+            lock (phones) phones.Clear();
+            current = null;
+            sender = null;
+        }
+
+        private PairedPhone Find(byte[] packet)
+        {
+            PairedPhone p;
+            lock (phones) return phones.TryGetValue(BitConverter.ToUInt64(packet, 4), out p) ? p : null;
+        }
+
+        private void Changed(PairedPhone p)
+        {
+            Action<PairedPhone> ev = PhoneChanged;
+            if (ev != null) ev(p);
+        }
+
+        private bool HeardWithin(int ms) { return sender != null && Environment.TickCount - lastPacketTick <= ms; }
 
         public IPAddress CurrentSender
         {
-            get
-            {
-                IPEndPoint s = sender;
-                if (s == null || Environment.TickCount - lastPacketTick > 1500) return null;
-                return s.Address;
-            }
+            get { IPEndPoint s = sender; return s != null && HeardWithin(1500) ? s.Address : null; }
         }
+
+        public string CurrentPhone
+        {
+            get { PairedPhone p = current; return p != null && HeardWithin(1500) ? p.Name : null; }
+        }
+
+        /// <summary>True while audio output is worth keeping open.</summary>
+        public bool Streaming { get { return HeardWithin(5000); } }
+
+        /// <summary>A phone without a (valid) pairing is sending audio.</summary>
+        public bool StrangerSending { get { return strangerSeen && Environment.TickCount - strangerTick < 3000; } }
 
         public void Start()
         {
@@ -428,7 +476,8 @@ namespace AudioBridge
         private void Loop()
         {
             var buf = new byte[4096];
-            byte[] hello = Encoding.UTF8.GetBytes("PAUH" + Environment.MachineName);
+            var plain = new byte[Link.PlainBytes];
+            byte[] name = Encoding.UTF8.GetBytes(Environment.MachineName);
             while (running)
             {
                 EndPoint from = new IPEndPoint(IPAddress.Any, 0);
@@ -438,76 +487,119 @@ namespace AudioBridge
                 {
                     if (!running) break;
                     if (ex.SocketErrorCode == SocketError.ConnectionReset || ex.SocketErrorCode == SocketError.MessageSize) continue;
+                    // Adapters come and go (USB unplugged, Wi-Fi switched): keep listening.
                     Error = "Network: " + ex.Message;
-                    break;
+                    Thread.Sleep(200);
+                    continue;
                 }
                 catch (ObjectDisposedException) { break; }
 
-                if (n < 4 || buf[0] != 'P' || buf[1] != 'A' || buf[2] != 'U') continue;
-                if (buf[3] == 'D' && n == 4)
+                try
                 {
-                    try { udp.SendTo(hello, from); } catch { }
-                    continue;
+                    byte[] reply = null;
+                    if (n == Link.AudioBytes && Link.IsMagic(buf, n, "PAU3")) OnAudio(buf, plain, (IPEndPoint)from);
+                    else if (n == 5 + Link.IdBytes && Link.IsMagic(buf, n, "PAUD3"))
+                    {
+                        ulong id = BitConverter.ToUInt64(buf, 5);
+                        bool known;
+                        lock (phones) known = phones.ContainsKey(id);
+                        reply = Link.Concat(Link.Ascii("PAUI"), pcId, new byte[] { (byte)(known ? 1 : 0) }, name);
+                    }
+                    else if (Link.IsMagic(buf, n, "PAP")) reply = Pairing.Handle(buf, n);
+                    else if (Link.IsMagic(buf, n, "PAU1") || Link.IsMagic(buf, n, "PAU2"))
+                        Error = "The phone app is outdated. Install the new AudioBridge.apk.";
+                    if (reply != null) udp.SendTo(reply, from);
                 }
-                if (buf[3] == '1')
-                {
-                    Error = "The phone app is outdated. Install the new AudioBridge.apk.";
-                    continue;
-                }
-                if (buf[3] != '2' || n != PacketBytes) continue;
-
-                var ep = (IPEndPoint)from;
-                IPEndPoint cur = sender;
-                int now = Environment.TickCount;
-                bool stale = now - lastPacketTick > 1000;
-                if (cur != null && !cur.Address.Equals(ep.Address) && !stale) continue; // one phone at a time
-
-                uint raw = BitConverter.ToUInt32(buf, 4);
-                long seq = buffer.Unwrap(raw);
-                // New phone, long pause, or the phone restarted its stream (sequence jumped far back).
-                if (stale || cur == null || !cur.Equals(ep) || buffer.IsFarBehind(seq))
-                {
-                    buffer.Reset();
-                    seq = raw;
-                }
-                sender = ep;
-                lastPacketTick = now;
-                Packets++;
-                Error = null;
-                buffer.Push(seq, buf, 8, 8 + JitterBuffer.ChunkBytes);
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { break; }
+                catch (System.Security.Cryptography.CryptographicException) { }
             }
+        }
+
+        private void OnAudio(byte[] buf, byte[] plain, IPEndPoint from)
+        {
+            int now = Environment.TickCount;
+            PairedPhone phone = Find(buf);
+            PairedPhone cur = current;
+            bool stale = cur == null || now - lastPacketTick > StaleMs;
+            if (phone == null) { strangerTick = now; strangerSeen = true; return; }
+            if (cur != null && cur != phone && !stale) return;            // one phone at a time
+
+            long session = BitConverter.ToInt64(buf, 12);
+            uint raw = BitConverter.ToUInt32(buf, 20);
+            bool newSession = session > phone.LastSession;
+            bool resume = !newSession && (stale || cur != phone);
+            // Older sessions, or old packets of an interrupted one, can only be recordings.
+            if (session < phone.LastSession || (resume && raw <= phone.MaxSeq)) return;
+            if (!phone.Audio.Open(buf, plain)) { Rejected++; return; }
+
+            long seq = raw;
+            if (newSession || resume)
+            {
+                // New phone, new session, or a long gap: start buffering afresh.
+                buffer.Reset();
+                phone.LastSession = session;
+                if (newSession) { phone.MaxSeq = -1; Changed(phone); }
+                current = phone;
+            }
+            else seq = buffer.Unwrap(raw);
+
+            if (raw > phone.MaxSeq)
+            {
+                phone.MaxSeq = raw;
+                // Follows the phone when it moves between Wi-Fi and USB.
+                if (!from.Equals(sender)) sender = from;
+                lastPacketTick = now;
+            }
+            Packets++;
+            Error = null;
+            buffer.Push(seq, plain, 0, JitterBuffer.ChunkBytes);
         }
 
         // Every 10 ms: ask the phone to resend missing packets; every second: tell it we're alive.
         private void NackLoop()
         {
             var seqs = new uint[100];
-            var pkt = new byte[6 + 4 * seqs.Length];
-            pkt[0] = (byte)'P'; pkt[1] = (byte)'A'; pkt[2] = (byte)'U'; pkt[3] = (byte)'N';
-            byte[] keepAlive = Encoding.ASCII.GetBytes("PAUK");
-            int lastKeepAlive = 0;
+            int lastKeepAlive = Environment.TickCount - 1000;
             while (running)
             {
                 Thread.Sleep(10);
-                IPEndPoint ep = sender;
-                if (ep == null || Environment.TickCount - lastPacketTick > 1500) continue;
-                try
+                if (!HeardWithin(1500)) continue;
+                int n = buffer.CollectMissing(seqs);
+                if (n > 0)
                 {
-                    int n = buffer.CollectMissing(seqs);
-                    if (n > 0)
-                    {
-                        pkt[4] = (byte)n; pkt[5] = (byte)(n >> 8);
-                        for (int i = 0; i < n; i++) Array.Copy(BitConverter.GetBytes(seqs[i]), 0, pkt, 6 + i * 4, 4);
-                        udp.SendTo(pkt, 6 + n * 4, SocketFlags.None, ep);
-                    }
-                    if (Environment.TickCount - lastKeepAlive > 1000)
-                    {
-                        lastKeepAlive = Environment.TickCount;
-                        udp.SendTo(keepAlive, ep);
-                    }
+                    var payload = new byte[2 + 4 * n];
+                    payload[0] = (byte)n; payload[1] = (byte)(n >> 8);
+                    for (int i = 0; i < n; i++) Array.Copy(BitConverter.GetBytes(seqs[i]), 0, payload, 2 + i * 4, 4);
+                    SendControl('N', payload);
                 }
-                catch { }
+                if (Environment.TickCount - lastKeepAlive >= 1000)
+                {
+                    lastKeepAlive = Environment.TickCount;
+                    SendControl('K', new byte[0]);
+                }
             }
+        }
+
+        private void SendControl(char type, byte[] payload)
+        {
+            PairedPhone p = current;
+            IPEndPoint to = sender;
+            Socket s = udp;
+            if (p == null || to == null || s == null) return;
+            try { s.SendTo(p.Control.Build(p.LastSession, type, payload), to); }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        /// <summary>Presses a media key on the phone. Sent three times in case one is lost; the phone acts once.</summary>
+        public void SendMediaKey(MediaKey key)
+        {
+            byte[] payload = Link.Concat(Link.Random(4), new byte[] { (byte)key });
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                for (int i = 0; i < 3; i++) { SendControl('M', payload); Thread.Sleep(40); }
+            });
         }
 
         public void Dispose()

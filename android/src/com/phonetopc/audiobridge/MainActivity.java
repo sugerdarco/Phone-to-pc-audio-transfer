@@ -9,10 +9,6 @@ import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
-import android.net.ConnectivityManager;
-import android.net.LinkAddress;
-import android.net.LinkProperties;
-import android.net.Network;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -33,22 +29,18 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.net.Inet4Address;
 import java.net.InetAddress;
-import java.net.SocketTimeoutException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 
 public class MainActivity extends Activity {
+    static final String ACTION_QUICK_START = "com.phonetopc.audiobridge.QUICK_START";
     private static final int REQ_PERMISSIONS = 1;
     private static final int REQ_CAPTURE = 2;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private Store store;
     private SharedPreferences prefs;
     private EditText hostInput;
     private RadioButton phoneAudio;
@@ -57,6 +49,11 @@ public class MainActivity extends Activity {
     private Button startButton;
     private Button findButton;
     private TextView statusText;
+
+    private byte[] pcId;                // the PC to stream to, once it was found and paired
+    private boolean busy;               // searching or pairing
+    private boolean quick;              // started from the Quick Settings tile
+    private volatile boolean pairCancelled;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -69,7 +66,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        store = new Store(this);
+        prefs = store.prefs;
 
         final int pad = dp(20);
         final ScrollView scroll = new ScrollView(this);
@@ -156,7 +154,7 @@ public class MainActivity extends Activity {
         muteBox = new CheckBox(this);
         muteBox.setText("Mute phone speaker while streaming");
         muteBox.setChecked(prefs.getBoolean("mute", true));
-        root.addView(muteBox, margins(0, 0, 0, dp(24)));
+        root.addView(muteBox, margins(0, 0, 0, dp(16)));
 
         startButton = new Button(this);
         startButton.setTextSize(18);
@@ -171,25 +169,80 @@ public class MainActivity extends Activity {
 
         statusText = text("");
         statusText.setTextSize(15);
-        root.addView(statusText, margins(0, dp(16), 0, dp(24)));
+        root.addView(statusText, margins(0, dp(16), 0, dp(16)));
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            Button tileButton = new Button(this, null, android.R.attr.borderlessButtonStyle);
+            tileButton.setText("Add a button to Quick Settings…");
+            tileButton.setAllCaps(false);
+            tileButton.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            tileButton.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    addTile();
+                }
+            });
+            root.addView(tileButton, margins(0, 0, 0, dp(16)));
+        }
 
         TextView help = text(
                 "1. Open Audio Bridge on the Windows PC.\n" +
                 "2. Connect both to the same Wi-Fi, or plug in a USB cable and turn on USB tethering " +
                 "(no USB debugging needed).\n" +
-                "3. Tap Find PC, then Start, and choose “Entire screen” if asked.\n\n" +
-                "Audio is sent uncompressed (48 kHz 16-bit PCM, better than Bluetooth LDAC). " +
+                "3. Tap Start. The first time, check that both screens show the same code. " +
+                "Choose “Entire screen” if Android asks.\n\n" +
+                "Audio is sent uncompressed (48 kHz 16-bit PCM) and encrypted. If you switch between Wi-Fi " +
+                "and USB, it finds the PC again by itself. " +
                 "Apps that block recording (some DRM video apps, calls) stay silent on the PC.");
         help.setAlpha(0.6f);
         help.setTextSize(13);
         root.addView(help);
 
         setContentView(scroll);
+        if (savedInstanceState == null) quickStart(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        quickStart(intent);
+    }
+
+    @Override
+    protected void onDestroy() {
+        pairCancelled = true;
+        super.onDestroy();
+    }
+
+    /** Opened by the Quick Settings tile: go straight to Android's capture prompt. */
+    private void quickStart(Intent intent) {
+        if (intent == null || !ACTION_QUICK_START.equals(intent.getAction())
+                || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        if (StreamService.running || busy) return;
+        quick = true;
+        onStartStop();
+    }
+
+    private void addTile() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        getSystemService(android.app.StatusBarManager.class).requestAddTileService(
+                new android.content.ComponentName(this, StartTile.class), "Audio Bridge",
+                android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_stat), getMainExecutor(),
+                new java.util.function.Consumer<Integer>() {
+                    @Override
+                    public void accept(Integer result) {
+                        if (result == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                            Toast.makeText(MainActivity.this, "It's already in Quick Settings", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        // Puts a volume back that couldn't be restored earlier (other output in use, app was killed).
+        if (!StreamService.running) new SpeakerMuter(this, ui).restore();
         ui.post(poll);
     }
 
@@ -202,9 +255,10 @@ public class MainActivity extends Activity {
     private void refresh() {
         boolean running = StreamService.running;
         startButton.setText(running ? "Stop streaming" : "Start streaming");
-        statusText.setText(StreamService.status);
-        hostInput.setEnabled(!running);
-        findButton.setEnabled(!running);
+        startButton.setEnabled(!busy);
+        if (!busy) statusText.setText(StreamService.status);
+        hostInput.setEnabled(!running && !busy);
+        findButton.setEnabled(!running && !busy);
         phoneAudio.setEnabled(!running);
         micAudio.setEnabled(!running);
         muteBox.setEnabled(!running);
@@ -215,13 +269,7 @@ public class MainActivity extends Activity {
             startService(new Intent(this, StreamService.class).setAction(StreamService.ACTION_STOP));
             return;
         }
-        String host = hostInput.getText().toString().trim();
-        if (host.isEmpty()) {
-            Toast.makeText(this, "Enter the PC address or tap Find PC", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        prefs.edit().putString("host", host).putBoolean("mic", micAudio.isChecked())
-                .putBoolean("mute", muteBox.isChecked()).apply();
+        prefs.edit().putBoolean("mic", micAudio.isChecked()).putBoolean("mute", muteBox.isChecked()).apply();
 
         List<String> missing = new ArrayList<>();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -237,7 +285,7 @@ public class MainActivity extends Activity {
             requestPermissions(missing.toArray(new String[0]), REQ_PERMISSIONS);
             return;
         }
-        beginCapture();
+        connect();
     }
 
     @Override
@@ -245,8 +293,9 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_PERMISSIONS) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            beginCapture();
+            connect();
         } else {
+            quick = false;
             Toast.makeText(this, "Audio permission is needed to capture sound", Toast.LENGTH_LONG).show();
         }
     }
@@ -271,6 +320,7 @@ public class MainActivity extends Activity {
         if (resultCode == RESULT_OK && data != null) {
             launchService(resultCode, data);
         } else {
+            quick = false;
             Toast.makeText(this, "Capture was cancelled", Toast.LENGTH_SHORT).show();
         }
     }
@@ -279,6 +329,7 @@ public class MainActivity extends Activity {
         Intent i = new Intent(this, StreamService.class)
                 .setAction(StreamService.ACTION_START)
                 .putExtra(StreamService.EXTRA_HOST, hostInput.getText().toString().trim())
+                .putExtra(StreamService.EXTRA_PC, pcId)
                 .putExtra(StreamService.EXTRA_MIC, micAudio.isChecked())
                 .putExtra(StreamService.EXTRA_MUTE, muteBox.isChecked())
                 .putExtra(StreamService.EXTRA_RESULT_CODE, resultCode)
@@ -286,27 +337,252 @@ public class MainActivity extends Activity {
         StreamService.status = "Starting…";
         startForegroundService(i);
         refresh();
+        if (quick) moveTaskToBack(true);        // back to the app the user came from
+        quick = false;
     }
 
-    // ---------- PC discovery: broadcast "PAUD", PC answers "PAUH<name>" ----------
+    // ---------- finding the PC and pairing with it ----------
 
-    private void findPc() {
-        findButton.setEnabled(false);
-        statusText.setText("Searching for PCs on this network…");
-        final List<InetAddress> targets = broadcastTargets();
+    private void setBusy(String message) {
+        busy = message != null;
+        refresh();
+        if (busy) statusText.setText(message);
+    }
+
+    /** Ends a search or pairing that didn't work out. */
+    private void fail(String message) {
+        quick = false;
+        StreamService.status = message;
+        setBusy(null);
+    }
+
+    /** Start was tapped: find the PC, pair if needed, then ask Android for the audio. */
+    private void connect() {
+        if (busy) return;
+        final String typed = hostInput.getText().toString().trim();
+        final boolean sameAsLast = !typed.isEmpty() && typed.equals(prefs.getString("host", ""));
+        final byte[] last = store.lastPc();
+        setBusy("Looking for the PC…");
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final Map<String, String> found = discover(targets);
+                InetAddress address = null;
+                try {
+                    if (!typed.isEmpty()) address = InetAddress.getByName(typed);
+                } catch (Exception ignored) {
+                }
+                final InetAddress wanted = address;
+                final List<Link.Found> found = Finder.search(store.phoneId(), wanted, last, 1800);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
-                        findButton.setEnabled(!StreamService.running);
-                        showDiscovery(found);
+                        if (isDestroyed()) return;
+                        setBusy(null);
+                        choosePc(typed, wanted, sameAsLast, last, found);
+                    }
+                });
+            }
+        }, "connect").start();
+    }
+
+    private void choosePc(String typed, InetAddress wanted, boolean sameAsLast, byte[] last, final List<Link.Found> found) {
+        Link.Found lastSeen = null;
+        for (Link.Found f : found) {
+            if (f.address.equals(wanted)) {
+                use(f);
+                return;
+            }
+            if (lastSeen == null && last != null && Arrays.equals(f.pcId, last)) lastSeen = f;
+        }
+        // The usual PC, now at another address (switched between Wi-Fi and USB, or got a new one).
+        if (lastSeen != null && (sameAsLast || typed.isEmpty())) {
+            use(lastSeen);
+        } else if (sameAsLast && last != null && wanted != null && store.key(last) != null) {
+            // Not answering right now: start anyway, the stream connects as soon as the PC is there.
+            pcId = last;
+            beginCapture();
+        } else if (last == null && !found.isEmpty()) {
+            pick(found, true);          // first start of this version, and the saved address is out of date
+        } else if (!typed.isEmpty()) {
+            fail("No answer from " + typed + ". Open Audio Bridge on the PC (the new version), connect both to the " +
+                    "same Wi-Fi or USB tethering, and click “Allow through Windows Firewall” there.");
+        } else if (found.isEmpty()) {
+            fail(NOT_FOUND);
+        } else {
+            pick(found, true);
+        }
+    }
+
+    private static final String NOT_FOUND = "No PC found. Make sure the new version of Audio Bridge is open on " +
+            "Windows, both devices are on the same network, and Windows Firewall allows it. You can also type the " +
+            "address shown on the PC.";
+
+    /** Streams to this PC, pairing first if the two don't know each other. */
+    private void use(Link.Found f) {
+        hostInput.setText(f.address.getHostAddress());
+        if (f.paired && store.key(f.pcId) != null) {
+            store.setLastPc(f.pcId, f.name, f.address.getHostAddress());
+            pcId = f.pcId;
+            beginCapture();
+        } else {
+            pairWith(f);
+        }
+    }
+
+    private void pairWith(final Link.Found f) {
+        pairCancelled = false;
+        final boolean[] confirmed = new boolean[1];
+        setBusy("Pairing with " + f.name + "…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String error = null;
+                final AlertDialog[] dialog = new AlertDialog[1];
+                try (Pairing p = new Pairing(f.address, Link.PORT, store.phoneId())) {
+                    if (!p.exchange(phoneName())) {
+                        error = f.name + " didn't answer. If you just declined there, wait 10 seconds and try again.";
+                    } else if (!Arrays.equals(p.pcId, f.pcId)) {
+                        error = "A different PC answered. Try again.";
+                    } else {
+                        final String code = p.code;
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!isDestroyed()) dialog[0] = showCode(f.name, code, confirmed);
+                            }
+                        });
+                        error = waitForBoth(p, f, confirmed);
+                    }
+                } catch (Exception e) {
+                    error = "Pairing failed: " + e.getMessage();
+                }
+                final String result = error;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (dialog[0] != null) dialog[0].dismiss();
+                        if (isDestroyed()) return;
+                        if (result != null) {
+                            fail(result);
+                            return;
+                        }
+                        setBusy(null);
+                        store.setLastPc(f.pcId, f.name, f.address.getHostAddress());
+                        pcId = f.pcId;
+                        beginCapture();
+                    }
+                });
+            }
+        }, "pairing").start();
+    }
+
+    /** Null once both sides said yes and the key is saved, otherwise what went wrong. */
+    private String waitForBoth(Pairing p, Link.Found f, boolean[] confirmed) throws Exception {
+        long end = System.nanoTime() + 120_000_000_000L;
+        int silent = 0;
+        while (System.nanoTime() < end) {
+            if (pairCancelled) return "Pairing cancelled";
+            boolean yes;
+            synchronized (confirmed) {
+                yes = confirmed[0];
+            }
+            int r = p.poll(yes);
+            if (r == Pairing.REJECTED) return "Declined on " + f.name;
+            if (r == Pairing.ALLOWED && yes) {
+                store.pair(p.pcId, p.master);
+                return null;
+            }
+            silent = r == Pairing.NO_ANSWER ? silent + 1 : 0;
+            if (silent > 12) return f.name + " stopped answering";
+            Thread.sleep(300);
+        }
+        return "Pairing took too long. Try again.";
+    }
+
+    private AlertDialog showCode(final String pcName, String code, final boolean[] confirmed) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(16), dp(24), 0);
+        final TextView message = text("Does " + pcName + " show the same code?");
+        TextView digits = text(code);
+        digits.setTextSize(40);
+        digits.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        box.addView(message);
+        box.addView(digits, margins(0, dp(12), 0, 0));
+        final AlertDialog d = new AlertDialog.Builder(this)
+                .setTitle("Pair with " + pcName)
+                .setView(box)
+                .setCancelable(false)
+                .setPositiveButton("Codes match", null)
+                .setNegativeButton("Cancel", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface di, int which) {
+                        pairCancelled = true;
+                    }
+                })
+                .show();
+        // Set here so that tapping it doesn't close the dialog.
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                synchronized (confirmed) {
+                    confirmed[0] = true;
+                }
+                v.setEnabled(false);
+                message.setText("Now click “Codes match, allow” on " + pcName + ".");
+            }
+        });
+        return d;
+    }
+
+    /** The name the user gave this phone, else its model. */
+    private String phoneName() {
+        String n = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);
+        return n == null || n.isEmpty() ? Build.MODEL : n;
+    }
+
+    private void findPc() {
+        if (busy) return;
+        setBusy("Searching for PCs on this network…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<Link.Found> found = Finder.search(store.phoneId(), null, null, 1800);
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isDestroyed()) return;
+                        setBusy(null);
+                        if (found.isEmpty()) fail(NOT_FOUND);
+                        else pick(found, false);
                     }
                 });
             }
         }, "discovery").start();
+    }
+
+    /** One PC: take it. Several: ask which one. */
+    private void pick(final List<Link.Found> found, final boolean start) {
+        if (found.size() == 1) {
+            hostInput.setText(found.get(0).address.getHostAddress());
+            Toast.makeText(this, "Found " + found.get(0).name, Toast.LENGTH_SHORT).show();
+            if (start) use(found.get(0));
+            return;
+        }
+        String[] labels = new String[found.size()];
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = found.get(i).name + "  (" + found.get(i).address.getHostAddress() + ")";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Choose your PC")
+                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        hostInput.setText(found.get(which).address.getHostAddress());
+                        if (start) use(found.get(which));
+                    }
+                })
+                .show();
     }
 
     /** Opens Android's tethering screen; USB tethering gives a wired network to the PC. */
@@ -315,8 +591,8 @@ public class MainActivity extends Activity {
                 .setTitle("USB cable")
                 .setMessage("1. Connect the phone to the PC with a USB cable.\n" +
                         "2. On the next screen, turn on “USB tethering”.\n" +
-                        "3. Come back and tap Find PC.\n\n" +
-                        "No USB debugging needed. If Find PC can't see the PC, click " +
+                        "3. Come back and tap Start.\n\n" +
+                        "No USB debugging needed. If the PC isn't found, click " +
                         "“Allow through Windows Firewall” in the PC app once.")
                 .setPositiveButton("Open settings", new android.content.DialogInterface.OnClickListener() {
                     @Override
@@ -333,111 +609,6 @@ public class MainActivity extends Activity {
                     }
                 })
                 .setNegativeButton("Cancel", null)
-                .show();
-    }
-
-    private List<InetAddress> broadcastTargets() {
-        List<InetAddress> out = new ArrayList<>();
-        try {
-            out.add(InetAddress.getByName("255.255.255.255"));
-            // Every interface, including USB tethering (rndis/ncm), which apps don't see as a "Network".
-            java.util.Enumeration<java.net.NetworkInterface> ifs = java.net.NetworkInterface.getNetworkInterfaces();
-            while (ifs != null && ifs.hasMoreElements()) {
-                java.net.NetworkInterface ni = ifs.nextElement();
-                try {
-                    if (!ni.isUp() || ni.isLoopback()) continue;
-                } catch (Exception e) {
-                    continue;
-                }
-                for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
-                    InetAddress bc = ia.getBroadcast();
-                    if (bc != null && !out.contains(bc)) out.add(bc);
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        try {
-            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-            for (Network net : cm.getAllNetworks()) {
-                LinkProperties lp = cm.getLinkProperties(net);
-                if (lp == null) continue;
-                for (LinkAddress la : lp.getLinkAddresses()) {
-                    InetAddress a = la.getAddress();
-                    int prefix = la.getPrefixLength();
-                    if (!(a instanceof Inet4Address) || a.isLoopbackAddress() || prefix <= 0 || prefix >= 31) continue;
-                    byte[] b = a.getAddress();
-                    int ip = ((b[0] & 0xff) << 24) | ((b[1] & 0xff) << 16) | ((b[2] & 0xff) << 8) | (b[3] & 0xff);
-                    int bc = ip | (-1 >>> prefix);
-                    out.add(InetAddress.getByAddress(new byte[]{
-                            (byte) (bc >>> 24), (byte) (bc >>> 16), (byte) (bc >>> 8), (byte) bc}));
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return out;
-    }
-
-    private static Map<String, String> discover(List<InetAddress> targets) {
-        Map<String, String> found = new LinkedHashMap<>();
-        DatagramSocket s = null;
-        try {
-            s = new DatagramSocket();
-            s.setBroadcast(true);
-            s.setSoTimeout(250);
-            byte[] q = "PAUD".getBytes(StandardCharsets.US_ASCII);
-            byte[] buf = new byte[512];
-            long end = System.currentTimeMillis() + 1800;
-            int round = 0;
-            while (System.currentTimeMillis() < end) {
-                if (round++ < 3) {
-                    for (InetAddress t : targets) {
-                        try {
-                            s.send(new DatagramPacket(q, q.length, t, StreamService.PORT));
-                        } catch (Exception ignored) {
-                        }
-                    }
-                }
-                try {
-                    DatagramPacket p = new DatagramPacket(buf, buf.length);
-                    s.receive(p);
-                    if (p.getLength() >= 4 && new String(buf, 0, 4, StandardCharsets.US_ASCII).equals("PAUH")) {
-                        String name = new String(buf, 4, p.getLength() - 4, StandardCharsets.UTF_8);
-                        found.put(p.getAddress().getHostAddress(), name);
-                    }
-                } catch (SocketTimeoutException ignored) {
-                }
-            }
-        } catch (Exception ignored) {
-        } finally {
-            if (s != null) s.close();
-        }
-        return found;
-    }
-
-    private void showDiscovery(Map<String, String> found) {
-        if (found.isEmpty()) {
-            statusText.setText("No PC found. Make sure Audio Bridge is open on Windows, both devices are on " +
-                    "the same network, and Windows Firewall allows it. You can also type the address shown on the PC.");
-            return;
-        }
-        statusText.setText(StreamService.status);
-        if (found.size() == 1) {
-            Map.Entry<String, String> e = found.entrySet().iterator().next();
-            hostInput.setText(e.getKey());
-            Toast.makeText(this, "Found " + e.getValue(), Toast.LENGTH_SHORT).show();
-            return;
-        }
-        final String[] ips = found.keySet().toArray(new String[0]);
-        String[] labels = new String[ips.length];
-        for (int i = 0; i < ips.length; i++) labels[i] = found.get(ips[i]) + "  (" + ips[i] + ")";
-        new AlertDialog.Builder(this)
-                .setTitle("Choose your PC")
-                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface d, int which) {
-                        hostInput.setText(ips[which]);
-                    }
-                })
                 .show();
     }
 

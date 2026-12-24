@@ -5,8 +5,8 @@ The audio is sent uncompressed and plays back on the PC exactly as captured.
 
 | Part | What it is | Size |
 |------|------------|------|
-| `android/` | Native Android app (Java, Android SDK only, no libraries). Captures phone audio with `AudioPlaybackCapture`, or the microphone. Android 10 to 16. | ~30 KB APK |
-| `windows/` | Windows receiver (C#, WinForms, built-in .NET Framework 4.8, WinMM output). Doesn't need an installer or runtime. | ~50 KB EXE |
+| `android/` | Native Android app (Java, Android SDK only, no libraries). Captures phone audio with `AudioPlaybackCapture`, or the microphone. Android 10 to 16. | ~45 KB APK |
+| `windows/` | Windows receiver (C#, WinForms, built-in .NET Framework 4.8, WinMM output). Doesn't need an installer or runtime. | ~80 KB EXE |
 
 ## Download
 
@@ -21,10 +21,20 @@ Every push to `main` rebuilds both. Update both apps together.
    - **Wi-Fi:** put both on the same network.
    - **USB cable:** plug in, then on the phone turn on **Settings > Network > Hotspot & tethering > USB tethering**.
      The app's "Use USB cable instead of Wi-Fi" button opens that screen. You don't need USB debugging.
-4. In the app, tap **Find PC**, then **Start streaming**. When asked, choose **Entire screen**; only audio is sent.
+4. In the app, tap **Start streaming**. The first time, the phone and the PC show a six-digit code: if they are the same, confirm on both.
+   When Android asks, choose **Entire screen**; only audio is sent.
 
-If **Find PC** doesn't find the PC, especially over USB, click **Allow through Windows Firewall** in the PC app once.
+If the phone doesn't find the PC, especially over USB, click **Allow through Windows Firewall** in the PC app once.
 Windows treats USB tethering as a new "Public" network and blocks the app there by default.
+
+## Everyday use
+
+- **Quick Settings tile:** tap "Add a button to Quick Settings" in the phone app, then start and stop from the notification shade. Android still shows its capture prompt at every start.
+- **Switching between Wi-Fi and USB:** the stream finds the PC again by itself, usually within a few seconds, without a new prompt.
+- **Controlling the phone's music from the PC:** Previous, Play / Pause and Next are in the PC window and in the tray menu.
+- **Start with Windows:** tick it in the PC app; it then starts hidden in the tray.
+- **Output device:** if the chosen device is unplugged, the PC plays on the default one and moves back when it returns. With no phone streaming, the sound device is released so the PC can go to sleep.
+- **Forget paired phones:** in the tray menu.
 
 ## Audio quality
 
@@ -33,19 +43,26 @@ Windows treats USB tethering as a new "Public" network and blocks the app there 
 - **No clicks from clock drift:** the phone and PC clocks never run at exactly the same speed. Instead of dropping samples, the PC uses a 64-tap windowed-sinc resampler and adjusts speed by at most ±0.05%, which you can't hear.
 - **Clean output:** the PC sends 32-bit float to Windows, from a "Pro Audio" priority thread with a 120 ms device queue.
 - Offline test (`tools/sim.cs`): 5% packet loss, Wi-Fi stalls and ±300 ppm clock drift gave 0 dropouts and a noise floor of about −90 dB (the 16-bit limit).
-- **Mute phone speaker while streaming** sets the phone's media volume to 0 and restores it when you stop. The PC still gets full volume, because Android captures the audio before the phone's volume is applied.
+- **Volume above 100%** goes through a look-ahead limiter, so loud songs don't crackle. At 100% and below, normal music isn't touched.
+- **Mute phone speaker while streaming** keeps the phone's media volume at 0, also after volume keys are pressed or headphones are connected, and restores it when you stop. The PC still gets full volume, because Android captures the audio before the phone's volume is applied.
 - The **Buffer** setting on the PC: **Music, 300 ms** (the default and the smoothest), Balanced 150 ms, or Low delay 60 ms (for video over USB).
 - Apps that opt out of capture stay silent. That includes some DRM video apps and calls. This is an Android restriction.
 
+## Security
+
+- Only paired phones can play on the PC, and the audio is encrypted (AES-128-CTR with HMAC-SHA256). Changed, forged or replayed packets are dropped in both directions.
+- Pairing uses an ECDH P-256 key exchange. The six-digit code shows that nobody sits in between, so do compare it.
+- The PC stores the keys encrypted for your Windows account, the phone in the app's private storage.
+
 ## Protocol
 
-UDP port **45999**, little-endian:
+UDP port **45999**. The packet formats are described at the top of `windows/Link.cs`. Audio packets carry 2.5 ms of PCM plus a copy of the audio from 20 ms earlier.
 
-- Audio: `"PAU2"` + `uint32 seq` + 480 bytes PCM (2.5 ms, s16le 48 kHz stereo) + the 480 bytes of packet `seq-8`
-- Resend request (PC to phone): `"PAUN"` + `uint16 count` + `count × uint32 seq`. Keep-alive (PC to phone): `"PAUK"`
-- Discovery: the phone broadcasts `"PAUD"` on every interface; the PC replies `"PAUH" + computer name`
+## Tests
 
-`tools/fake-phone.ps1 [-LossPercent 10]` sends a test tone to the receiver without a phone.
+- `tools\test.bat` builds the test tools, then runs the link self-test (pairing, encryption, forged and replayed packets, packet loss, address changes, restarts) and the audio quality simulation.
+- `tools\out\linktest.exe phone [ip] [seconds] [loss%]` acts as a phone and plays a tone on the PC app.
+- On GitHub, `tools/InteropPhone.java` also runs the phone app's own networking code against the PC app's code.
 
 ## Build it yourself
 

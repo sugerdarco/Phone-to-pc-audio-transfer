@@ -1,29 +1,43 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Audio Bridge Receiver")]
 [assembly: AssemblyProduct("Audio Bridge")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 namespace AudioBridge
 {
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
+            // --tray: start hidden (used by "Start with Windows"). --port and --data: for testing.
+            bool hidden = false;
+            int port = AudioReceiver.DefaultPort;
+            string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AudioBridge");
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--tray") hidden = true;
+                else if (args[i] == "--port" && i + 1 < args.Length) int.TryParse(args[++i], out port);
+                else if (args[i] == "--data" && i + 1 < args.Length) data = args[++i];
+            }
+            string instance = "AudioBridgeReceiver.SingleInstance" + (port == AudioReceiver.DefaultPort ? "" : "." + port);
             bool created;
-            using (var mutex = new Mutex(true, "AudioBridgeReceiver.SingleInstance", out created))
+            using (var mutex = new Mutex(true, instance, out created))
             {
                 if (!created)
                 {
@@ -32,7 +46,7 @@ namespace AudioBridge
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainForm());
+                Application.Run(new MainForm(hidden, port, data));
             }
         }
     }
@@ -55,23 +69,25 @@ namespace AudioBridge
         private readonly TrackBar volume = new TrackBar();
         private readonly Label volumeLabel = new Label();
         private readonly CheckBox trayBox = new CheckBox();
+        private readonly CheckBox startupBox = new CheckBox();
+        private readonly List<Button> mediaButtons = new List<Button>();
+        private readonly List<ToolStripItem> mediaItems = new List<ToolStripItem>();
         private readonly NotifyIcon tray = new NotifyIcon();
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private readonly Dictionary<string, string> settings = new Dictionary<string, string>();
+        private readonly string settingsPath;
         private bool trayHintShown;
+        private bool startHidden;
+        private bool settingsDirty;
+        private bool fillingDevices;
+        private int ticks;
         private IPAddress lastPeer;
         private bool lastPeerUsb;
 
-        private static string SettingsPath
+        public MainForm(bool startHidden, int port, string dataFolder)
         {
-            get
-            {
-                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AudioBridge", "settings.ini");
-            }
-        }
-
-        public MainForm()
-        {
+            this.startHidden = startHidden;
+            settingsPath = Path.Combine(dataFolder, "settings.ini");
             LoadSettings();
             Text = "Audio Bridge";
             Font = new Font("Segoe UI", 9.5f);
@@ -111,6 +127,14 @@ namespace AudioBridge
             statsLabel.AutoSize = true;
             statsLabel.ForeColor = SystemColors.GrayText;
 
+            var keys = new FlowLayoutPanel();
+            keys.AutoSize = true;
+            keys.WrapContents = false;
+            AddMediaButton(keys, "Previous", AudioReceiver.MediaKey.Previous);
+            AddMediaButton(keys, "Play / Pause", AudioReceiver.MediaKey.PlayPause);
+            AddMediaButton(keys, "Next", AudioReceiver.MediaKey.Next);
+            AddRow(grid, 5, "Phone music", keys);
+
             level.Maximum = 100;
             level.Size = new Size(290, 10);
             AddRow(grid, 4, "Level", level);
@@ -119,22 +143,25 @@ namespace AudioBridge
             fw.Text = "Allow through Windows Firewall";
             fw.AutoSize = true;
             fw.Click += delegate { FixFirewall(); };
-            AddRow(grid, 5, "Firewall", fw);
+            AddRow(grid, 6, "Firewall", fw);
 
             deviceBox.DropDownStyle = ComboBoxStyle.DropDownList;
             deviceBox.Width = 290;
-            deviceBox.Items.Add("Default output device");
-            foreach (string d in WinMM.OutputDevices()) deviceBox.Items.Add(d);
-            deviceBox.SelectedIndex = Math.Max(0, deviceBox.Items.IndexOf(Get("device", "")));
-            deviceBox.SelectedIndexChanged += delegate { Set("device", deviceBox.SelectedIndex == 0 ? "" : (string)deviceBox.SelectedItem); RestartPlayer(); };
-            AddRow(grid, 6, "Output", deviceBox);
+            FillDevices(WinMM.OutputDevices());
+            deviceBox.SelectedIndexChanged += delegate
+            {
+                if (fillingDevices) return;
+                Set("device", deviceBox.SelectedIndex <= 0 ? "" : DeviceName((string)deviceBox.SelectedItem));
+                RestartPlayer();
+            };
+            AddRow(grid, 7, "Output", deviceBox);
 
             latencyBox.DropDownStyle = ComboBoxStyle.DropDownList;
             latencyBox.Width = 290;
             latencyBox.Items.AddRange(LatencyNames);
             latencyBox.SelectedIndex = Clamp(ParseInt(Get("buffer", "0"), 0), 0, 2);
             latencyBox.SelectedIndexChanged += delegate { ApplyLatency(); Set("buffer", latencyBox.SelectedIndex.ToString()); };
-            AddRow(grid, 7, "Buffer", latencyBox);
+            AddRow(grid, 8, "Buffer", latencyBox);
 
             var volPanel = new FlowLayoutPanel();
             volPanel.AutoSize = true;
@@ -150,30 +177,47 @@ namespace AudioBridge
             volumeLabel.Margin = new Padding(3, 8, 3, 0);
             volPanel.Controls.Add(volume);
             volPanel.Controls.Add(volumeLabel);
-            AddRow(grid, 8, "Volume", volPanel);
+            AddRow(grid, 9, "Volume", volPanel);
 
             trayBox.Text = "Minimize to system tray";
             trayBox.AutoSize = true;
             trayBox.Checked = Get("tray", "1") == "1";
             trayBox.CheckedChanged += delegate { Set("tray", trayBox.Checked ? "1" : "0"); };
-            grid.Controls.Add(trayBox, 1, 9);
+            grid.Controls.Add(trayBox, 1, 10);
+
+            startupBox.Text = "Start with Windows (hidden in the tray)";
+            startupBox.AutoSize = true;
+            startupBox.Checked = Startup.Enabled;
+            if (startupBox.Checked) Startup.Set(true);          // follow the EXE if it was moved
+            startupBox.CheckedChanged += delegate
+            {
+                if (Startup.Set(startupBox.Checked)) return;
+                MessageBox.Show(this, "Windows didn't allow this change.", "Audio Bridge");
+            };
+            grid.Controls.Add(startupBox, 1, 11);
 
             var help = new Label();
             help.Text = "Wi-Fi: put phone and PC on the same network.\nUSB cable: plug in and turn on USB tethering on the phone " +
-                        "(Settings > Network > Hotspot & tethering).\nThen tap Find PC and Start in the phone app. " +
+                        "(Settings > Network > Hotspot & tethering).\nThen tap Start in the phone app. The first time, both show a code to compare. " +
                         "If the phone can't find this PC, click \"Allow through Windows Firewall\".";
             help.UseMnemonic = false;
             help.ForeColor = SystemColors.GrayText;
             help.AutoSize = true;
             help.MaximumSize = new Size(390, 0);
             help.Margin = new Padding(3, 10, 3, 0);
-            grid.Controls.Add(help, 0, 10);
+            grid.Controls.Add(help, 0, 12);
             grid.SetColumnSpan(help, 2);
 
             Controls.Add(grid);
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("Show", null, delegate { ShowFromTray(); });
+            menu.Items.Add(new ToolStripSeparator());
+            AddMediaItem(menu, "Play / Pause", AudioReceiver.MediaKey.PlayPause);
+            AddMediaItem(menu, "Next song", AudioReceiver.MediaKey.Next);
+            AddMediaItem(menu, "Previous song", AudioReceiver.MediaKey.Previous);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Forget paired phones", null, delegate { ForgetPhones(); });
             menu.Items.Add("Exit", null, delegate { Close(); });
             tray.ContextMenuStrip = menu;
             tray.Icon = Icon ?? SystemIcons.Application;
@@ -184,22 +228,136 @@ namespace AudioBridge
             ApplyVolume();
             ipLabel.Text = LocalAddresses();
 
-            receiver = new AudioReceiver(buffer);
+            receiver = new AudioReceiver(buffer, PcId(), port);
+            LoadPhones();
+            receiver.PhoneChanged += delegate(PairedPhone p) { OnUi(delegate { SavePhone(p); }); };
+            receiver.Pairing.Requested += delegate(PairingRequest r) { OnUi(delegate { new PairDialog(r).Show(); }); };
+            CreateHandle();                 // so network events can reach this window while it's hidden
             try { receiver.Start(); }
             catch (Exception ex)
             {
-                receiver.Error = "Cannot listen on UDP port " + AudioReceiver.Port + ": " + ex.Message;
+                receiver.Error = "Cannot listen on UDP port " + receiver.Port + ": " + ex.Message;
             }
             RestartPlayer();
 
             timer.Interval = 200;
             timer.Tick += delegate { RefreshStatus(); };
             timer.Start();
-            NetworkChange.NetworkAddressChanged += delegate
-            {
-                try { BeginInvoke((MethodInvoker)delegate { ipLabel.Text = LocalAddresses(); }); } catch { }
-            };
+            NetworkChange.NetworkAddressChanged += delegate { OnUi(delegate { ipLabel.Text = LocalAddresses(); }); };
+            if (startHidden) tray.Visible = true;
             RefreshStatus();
+        }
+
+        // Started with --tray: stay invisible until the tray icon is used.
+        protected override void SetVisibleCore(bool value)
+        {
+            base.SetVisibleCore(value && !startHidden);
+        }
+
+        private void OnUi(MethodInvoker action)
+        {
+            try { if (!IsDisposed && IsHandleCreated) BeginInvoke(action); }
+            catch (InvalidOperationException) { }               // closing
+        }
+
+        // ---- controlling the phone's music ----
+
+        private void AddMediaButton(Control parent, string text, AudioReceiver.MediaKey key)
+        {
+            var b = new Button();
+            b.Text = text;
+            b.AutoSize = true;
+            b.Click += delegate { receiver.SendMediaKey(key); };
+            parent.Controls.Add(b);
+            mediaButtons.Add(b);
+        }
+
+        private void AddMediaItem(ContextMenuStrip menu, string text, AudioReceiver.MediaKey key)
+        {
+            mediaItems.Add(menu.Items.Add(text, null, delegate { receiver.SendMediaKey(key); }));
+        }
+
+        // ---- paired phones; keys are encrypted for this Windows user ----
+
+        private byte[] PcId()
+        {
+            try
+            {
+                byte[] id = Convert.FromBase64String(Get("pcid", ""));
+                if (id.Length == Link.IdBytes) return id;
+            }
+            catch (FormatException) { }
+            byte[] fresh = Link.Random(Link.IdBytes);
+            Set("pcid", Convert.ToBase64String(fresh));
+            SaveSettings();
+            return fresh;
+        }
+
+        private void LoadPhones()
+        {
+            foreach (var kv in settings.Where(k => k.Key.StartsWith("phone.")).ToArray())
+            {
+                try
+                {
+                    string[] f = kv.Value.Split('|');
+                    byte[] id = BitConverter.GetBytes(ulong.Parse(kv.Key.Substring(6), NumberStyles.HexNumber));
+                    byte[] key = ProtectedData.Unprotect(Convert.FromBase64String(f[0]), null, DataProtectionScope.CurrentUser);
+                    receiver.AddPhone(new PairedPhone(id, key, Encoding.UTF8.GetString(Convert.FromBase64String(f[2])), long.Parse(f[1])));
+                }
+                catch (Exception) { settings.Remove(kv.Key); }  // unreadable: that phone pairs again
+            }
+        }
+
+        private void SavePhone(PairedPhone p)
+        {
+            Set("phone." + p.IdNumber.ToString("x16"),
+                Convert.ToBase64String(ProtectedData.Protect(p.Key, null, DataProtectionScope.CurrentUser)) + "|" +
+                p.LastSession + "|" + Convert.ToBase64String(Encoding.UTF8.GetBytes(p.Name)));
+            SaveSettings();
+        }
+
+        private void ForgetPhones()
+        {
+            if (MessageBox.Show("Forget all paired phones? Each one has to be paired again before it can play here.",
+                                "Audio Bridge", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
+            receiver.ForgetPhones();
+            foreach (string k in settings.Keys.Where(k => k.StartsWith("phone.")).ToArray()) settings.Remove(k);
+            SaveSettings();
+        }
+
+        // ---- output devices ----
+
+        private const string Missing = " (not connected)";
+
+        private static string DeviceName(string item)
+        {
+            return item.EndsWith(Missing) ? item.Substring(0, item.Length - Missing.Length) : item;
+        }
+
+        /// <summary>Fills the list and keeps the user's choice, even while that device is unplugged.</summary>
+        private void FillDevices(List<string> names)
+        {
+            fillingDevices = true;
+            string chosen = Get("device", "");
+            deviceBox.Items.Clear();
+            deviceBox.Items.Add("Default output device");
+            foreach (string d in names) deviceBox.Items.Add(d);
+            if (chosen.Length > 0 && !names.Contains(chosen)) deviceBox.Items.Add(chosen + Missing);
+            int i = chosen.Length == 0 ? 0 : names.Contains(chosen) ? 1 + names.IndexOf(chosen) : deviceBox.Items.Count - 1;
+            deviceBox.SelectedIndex = i;
+            knownDevices = names;
+            fillingDevices = false;
+        }
+
+        private List<string> knownDevices = new List<string>();
+
+        private void CheckDevices()
+        {
+            if (deviceBox.DroppedDown) return;
+            List<string> now = WinMM.OutputDevices();
+            if (now.SequenceEqual(knownDevices)) return;
+            FillDevices(now);
+            if (player != null) player.DevicesChanged(now);
         }
 
         private static void AddRow(TableLayoutPanel grid, int row, string caption, Control value)
@@ -225,17 +383,23 @@ namespace AudioBridge
         private void RestartPlayer()
         {
             if (player != null) { player.Dispose(); player = null; }
-            int id = deviceBox.SelectedIndex <= 0 ? WinMM.WAVE_MAPPER : deviceBox.SelectedIndex - 1;
-            player = new WaveOutPlayer(buffer, id);
+            AudioReceiver r = receiver;
+            player = new WaveOutPlayer(buffer, Get("device", ""), delegate { return r.Streaming; });
             player.Start();
         }
 
         private void RefreshStatus()
         {
+            if (++ticks % 10 == 0)          // every 2 s
+            {
+                CheckDevices();
+                if (settingsDirty) SaveSettings();
+            }
             string err = (receiver != null ? receiver.Error : null) ?? (player != null ? player.Error : null);
             IPAddress fromIp = receiver != null ? receiver.CurrentSender : null;
             if (fromIp != null && !fromIp.Equals(lastPeer)) { lastPeer = fromIp; lastPeerUsb = IsUsbPeer(fromIp); }
-            string from = fromIp == null ? null : fromIp + (lastPeerUsb ? " (USB cable)" : "");
+            string phone = receiver.CurrentPhone;
+            string from = fromIp == null || phone == null ? null : phone + (lastPeerUsb ? " (USB cable)" : " (Wi-Fi)");
             if (err != null)
             {
                 statusLabel.Text = err;
@@ -243,8 +407,14 @@ namespace AudioBridge
             }
             else if (from != null)
             {
-                statusLabel.Text = "Playing audio from " + from;
+                statusLabel.Text = "Playing audio from " + from +
+                    (player.OnFallback ? "\nChosen output isn't connected, using the default one" : "");
                 statusLabel.ForeColor = Color.SeaGreen;
+            }
+            else if (receiver.StrangerSending)
+            {
+                statusLabel.Text = "A phone that isn't paired is sending audio. On the phone, tap Stop, then Start, to pair it.";
+                statusLabel.ForeColor = Color.Firebrick;
             }
             else
             {
@@ -253,13 +423,16 @@ namespace AudioBridge
             }
             long dropouts = buffer.Underruns + (player != null ? player.DeviceStarved : 0);
             statsLabel.Text = string.Format(
-                "48 kHz uncompressed → {0} · buffer {1} ms · clock {2:+0;-0;0} ppm\nrepaired {3} · resent {4} · lost {5} · dropouts {6}",
-                player != null && player.FloatOutput ? "32-bit float" : "16-bit",
+                "48 kHz uncompressed, encrypted → {0}\nbuffer {1} ms · clock {2:+0;-0;0} ppm\nrepaired {3} · resent {4} · lost {5} · dropouts {6}",
+                player == null || !player.Open ? "output idle" : player.FloatOutput ? "32-bit float" : "16-bit",
                 from != null ? buffer.BufferedMs : 0, from != null ? buffer.DriftPpm : 0,
                 buffer.Recovered, buffer.Resent, buffer.Concealed, dropouts);
             int peak = from != null ? buffer.Peak : 0;
             level.Value = Clamp((int)(Math.Sqrt(peak / 32767.0) * 100), 0, 100);
-            tray.Text = from != null ? "Audio Bridge – playing from " + from : "Audio Bridge – waiting";
+            string tip = from != null ? "Audio Bridge – playing from " + from : "Audio Bridge – waiting";
+            tray.Text = tip.Length > 63 ? tip.Substring(0, 62) + "…" : tip;     // Windows allows 63 characters
+            foreach (Button b in mediaButtons) b.Enabled = from != null;
+            foreach (ToolStripItem m in mediaItems) m.Enabled = from != null;
         }
 
         private static string LocalAddresses()
@@ -331,7 +504,7 @@ namespace AudioBridge
             string exe = Application.ExecutablePath;
             string args = "/c netsh advfirewall firewall delete rule name=all program=\"" + exe + "\" & " +
                           "netsh advfirewall firewall add rule name=\"Audio Bridge\" dir=in action=allow program=\"" + exe +
-                          "\" protocol=udp localport=" + AudioReceiver.Port + " profile=any enable=yes";
+                          "\" protocol=udp localport=" + receiver.Port + " profile=any enable=yes";
             var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", args);
             psi.Verb = "runas"; // Windows asks for administrator permission
             psi.UseShellExecute = true;
@@ -369,6 +542,7 @@ namespace AudioBridge
 
         private void ShowFromTray()
         {
+            startHidden = false;
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
@@ -390,8 +564,8 @@ namespace AudioBridge
         {
             try
             {
-                if (!File.Exists(SettingsPath)) return;
-                foreach (string line in File.ReadAllLines(SettingsPath))
+                if (!File.Exists(settingsPath)) return;
+                foreach (string line in File.ReadAllLines(settingsPath))
                 {
                     int eq = line.IndexOf('=');
                     if (eq > 0) settings[line.Substring(0, eq)] = line.Substring(eq + 1);
@@ -402,10 +576,11 @@ namespace AudioBridge
 
         private void SaveSettings()
         {
+            settingsDirty = false;
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
-                File.WriteAllLines(SettingsPath, settings.Select(kv => kv.Key + "=" + kv.Value).ToArray());
+                Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
+                File.WriteAllLines(settingsPath, settings.Select(kv => kv.Key + "=" + kv.Value).ToArray());
             }
             catch { }
         }
@@ -416,7 +591,7 @@ namespace AudioBridge
             return settings.TryGetValue(key, out v) ? v : fallback;
         }
 
-        private void Set(string key, string value) { settings[key] = value; }
+        private void Set(string key, string value) { settings[key] = value; settingsDirty = true; }
 
         private static int ParseInt(string s, int fallback)
         {

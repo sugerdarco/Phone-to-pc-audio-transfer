@@ -95,23 +95,35 @@ namespace AudioBridge
         }
     }
 
+    /// <summary>
+    /// Keeps audio playing on the chosen device. Opens it when a phone starts streaming, closes it
+    /// when nothing has arrived for a few seconds (an open device keeps the PC from sleeping), and
+    /// reopens it by itself after a device is unplugged, plugged in or fails.
+    /// </summary>
     internal sealed class WaveOutPlayer : IDisposable
     {
         private const int BufferCount = 6;
         private const int BufferFrames = 960; // 20 ms -> 120 ms queued at the device
+        private const int StuckMs = 1000;     // no buffer finished for this long: the device is gone
 
         private readonly JitterBuffer source;
-        private readonly int deviceId;
+        private readonly Func<bool> wanted;
+        private readonly string deviceName;   // "" = Windows default
+        private readonly Limiter limiter = new Limiter();
         private Thread thread;
         private volatile bool running;
+        private volatile bool reopen;
         public volatile string Error;
         public long DeviceStarved;      // times Windows ran out of queued audio
         public volatile bool FloatOutput;
+        public volatile bool Open;
+        public volatile bool OnFallback; // chosen device is missing, playing on the default one
 
-        public WaveOutPlayer(JitterBuffer source, int deviceId)
+        public WaveOutPlayer(JitterBuffer source, string deviceName, Func<bool> wanted)
         {
             this.source = source;
-            this.deviceId = deviceId;
+            this.deviceName = deviceName;
+            this.wanted = wanted;
         }
 
         public void Start()
@@ -122,6 +134,12 @@ namespace AudioBridge
             thread.Name = "waveOut";
             thread.Priority = ThreadPriority.Highest;
             thread.Start();
+        }
+
+        /// <summary>Call when Windows' device list changed: moves back to the chosen device if it returned.</summary>
+        public void DevicesChanged(List<string> names)
+        {
+            if (OnFallback && names.Contains(deviceName)) reopen = true;
         }
 
         private static WinMM.WAVEFORMATEX Format(bool useFloat)
@@ -141,7 +159,31 @@ namespace AudioBridge
             int mmIndex = 0;
             IntPtr mmcss = IntPtr.Zero;
             try { mmcss = WinMM.AvSetMmThreadCharacteristics("Pro Audio", ref mmIndex); } catch { }
-            WinMM.timeBeginPeriod(1);
+            while (running)
+            {
+                if (!wanted()) { Error = null; Thread.Sleep(30); continue; }
+                string failure = null;
+                try { failure = Play(); }
+                catch (Exception ex) { failure = ex.Message; }
+                Open = false;
+                Error = failure;
+                // Device trouble: give Windows a moment, then try again.
+                for (int i = 0; failure != null && i < 10 && running; i++) Thread.Sleep(100);
+            }
+            if (mmcss != IntPtr.Zero) { try { WinMM.AvRevertMmThreadCharacteristics(mmcss); } catch { } }
+        }
+
+        /// <summary>Plays until stopped, idle or told to reopen (null), or until the device fails (reason).</summary>
+        private string Play()
+        {
+            reopen = false;
+            int id = WinMM.WAVE_MAPPER;
+            if (deviceName.Length > 0)
+            {
+                int found = WinMM.OutputDevices().IndexOf(deviceName);
+                OnFallback = found < 0;
+                if (found >= 0) id = found;
+            }
 
             int hdrSize = Marshal.SizeOf(typeof(WinMM.WAVEHDR));
             int flagsOffset = (int)Marshal.OffsetOf(typeof(WinMM.WAVEHDR), "dwFlags");
@@ -150,23 +192,23 @@ namespace AudioBridge
             var samples = new float[BufferFrames * 2];
             var pcm16 = new short[BufferFrames * 2];
             IntPtr hwo = IntPtr.Zero;
-            int bufferBytes = 0;
 
+            WinMM.timeBeginPeriod(1);
             using (var evt = new AutoResetEvent(false))
             {
                 try
                 {
                     IntPtr cb = evt.SafeWaitHandle.DangerousGetHandle();
                     var fmt = Format(true);
-                    int rc = WinMM.waveOutOpen(out hwo, new IntPtr(deviceId), ref fmt, cb, IntPtr.Zero, WinMM.CALLBACK_EVENT);
+                    int rc = WinMM.waveOutOpen(out hwo, new IntPtr(id), ref fmt, cb, IntPtr.Zero, WinMM.CALLBACK_EVENT);
                     FloatOutput = rc == 0;
                     if (rc != 0)
                     {
                         fmt = Format(false);
-                        rc = WinMM.waveOutOpen(out hwo, new IntPtr(deviceId), ref fmt, cb, IntPtr.Zero, WinMM.CALLBACK_EVENT);
+                        rc = WinMM.waveOutOpen(out hwo, new IntPtr(id), ref fmt, cb, IntPtr.Zero, WinMM.CALLBACK_EVENT);
                     }
-                    if (rc != 0) { hwo = IntPtr.Zero; Error = "Cannot open audio device (WinMM error " + rc + ")"; return; }
-                    bufferBytes = BufferFrames * fmt.nBlockAlign;
+                    if (rc != 0) { hwo = IntPtr.Zero; return "No audio output available (code " + rc + "). Retrying…"; }
+                    int bufferBytes = BufferFrames * fmt.nBlockAlign;
 
                     for (int i = 0; i < BufferCount; i++)
                     {
@@ -177,29 +219,34 @@ namespace AudioBridge
                         h.dwBufferLength = bufferBytes;
                         Marshal.StructureToPtr(h, headers[i], false);
                         WinMM.waveOutPrepareHeader(hwo, headers[i], hdrSize);
-                        Fill(samples, pcm16, datas[i]);
-                        WinMM.waveOutWrite(hwo, headers[i], hdrSize);
+                        // Start with silence: taking 120 ms of music at once would leave the network
+                        // buffer that much shorter than the user chose.
+                        Marshal.Copy(new byte[bufferBytes], 0, datas[i], bufferBytes);
+                        rc = WinMM.waveOutWrite(hwo, headers[i], hdrSize);
+                        if (rc != 0) return "Audio device error (code " + rc + "). Reopening…";
                     }
+                    Open = true;
+                    Error = null;
 
-                    while (running)
+                    int lastDone = Environment.TickCount;
+                    while (running && !reopen && wanted())
                     {
                         evt.WaitOne(20);
                         int done = 0;
                         for (int i = 0; i < BufferCount; i++)
                             if ((Marshal.ReadInt32(headers[i], flagsOffset) & WinMM.WHDR_DONE) != 0) done++;
                         if (done == BufferCount) DeviceStarved++;
+                        if (done > 0) lastDone = Environment.TickCount;
+                        else if (Environment.TickCount - lastDone > StuckMs) return "Audio device stopped responding. Reopening…";
                         for (int i = 0; i < BufferCount && running; i++)
                         {
                             if ((Marshal.ReadInt32(headers[i], flagsOffset) & WinMM.WHDR_DONE) == 0) continue;
                             Fill(samples, pcm16, datas[i]);
                             rc = WinMM.waveOutWrite(hwo, headers[i], hdrSize);
-                            if (rc != 0) { Error = "Audio device error (WinMM " + rc + ")"; running = false; }
+                            if (rc != 0) return "Audio device error (code " + rc + "). Reopening…";
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    Error = ex.Message;
+                    return null;
                 }
                 finally
                 {
@@ -216,7 +263,6 @@ namespace AudioBridge
                         if (datas[i] != IntPtr.Zero) Marshal.FreeHGlobal(datas[i]);
                     }
                     WinMM.timeEndPeriod(1);
-                    if (mmcss != IntPtr.Zero) { try { WinMM.AvRevertMmThreadCharacteristics(mmcss); } catch { } }
                 }
             }
         }
@@ -226,6 +272,8 @@ namespace AudioBridge
             // A bug in the buffer must never kill playback: output one block of silence instead.
             try { source.Pull(samples, BufferFrames); }
             catch { Array.Clear(samples, 0, samples.Length); }
+            // Boosted volume needs headroom; at 100% and below normal music passes untouched.
+            limiter.Process(samples, BufferFrames, source.VolumePercent > 100 ? 0.98f : 1f);
 
             if (FloatOutput)
             {

@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 
 API=36
 VERSION_CODE="${VERSION_CODE:-1}"
-VERSION_NAME="${VERSION_NAME:-1.0}"
+VERSION_NAME="${VERSION_NAME:-2.0}"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?set ANDROID_HOME}}"
 JAR="$SDK/platforms/android-$API/android.jar"
 if [ ! -f "$JAR" ]; then

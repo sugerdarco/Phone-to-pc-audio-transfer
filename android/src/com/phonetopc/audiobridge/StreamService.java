@@ -23,33 +23,27 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
+import android.view.KeyEvent;
 
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.util.List;
 
 /**
- * Captures phone audio (or the mic) and streams it to the PC as uncompressed PCM over UDP
- * (Wi-Fi, hotspot or USB tethering).
- * Packet: "PAU2" | uint32 LE seq | 480 bytes s16le 48 kHz stereo (2.5 ms) | the chunk of seq-8.
+ * Captures phone audio (or the mic) and streams it to the paired PC, uncompressed and encrypted
+ * (Wi-Fi, hotspot or USB tethering). PcLink does the networking.
  */
 public class StreamService extends Service {
     public static final String ACTION_START = "com.phonetopc.audiobridge.START";
     public static final String ACTION_STOP = "com.phonetopc.audiobridge.STOP";
     public static final String EXTRA_HOST = "host";
+    public static final String EXTRA_PC = "pc";
     public static final String EXTRA_MIC = "mic";
     public static final String EXTRA_MUTE = "mute";
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
 
-    public static final int PORT = 45999;
     private static final int SAMPLE_RATE = 48000;
-    private static final int CHUNK_BYTES = 480; // 2.5 ms of 48 kHz stereo 16-bit
-    private static final int REDUNDANCY = 8;    // each packet also carries the chunk from 20 ms earlier
-    private static final int HISTORY = 1024;    // 2.56 s kept for resend requests (power of two)
 
-    private volatile int sentSeq = -1;
-    private volatile long lastPcContact;
     private static final String CHANNEL_ID = "stream";
     private static final int NOTIFICATION_ID = 1;
 
@@ -65,7 +59,8 @@ public class StreamService extends Service {
     private WifiManager.WifiLock wifiLock;
     private WifiManager.WifiLock wifiPerfLock;
     private String host = "";
-    private int savedVolume = -1;
+    private String pcName = "the PC";
+    private SpeakerMuter muter;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -80,7 +75,11 @@ public class StreamService extends Service {
         }
         stopWorker();
 
+        Store store = new Store(this);
         host = intent.getStringExtra(EXTRA_HOST);
+        pcName = store.lastPcName();
+        final byte[] pcId = intent.getByteArrayExtra(EXTRA_PC);
+        final byte[] key = pcId == null ? null : store.key(pcId);
         boolean mic = intent.getBooleanExtra(EXTRA_MIC, false);
         boolean muteSpeaker = intent.getBooleanExtra(EXTRA_MUTE, true) && !mic;
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
@@ -89,7 +88,7 @@ public class StreamService extends Service {
                 : intent.<Intent>getParcelableExtra(EXTRA_RESULT_DATA);
 
         // Android 14+: must be in the foreground with the right type BEFORE getMediaProjection().
-        Notification n = buildNotification("Connecting to " + host + "…");
+        Notification n = buildNotification("Connecting to " + pcName + "…");
         try {
             if (mic) {
                 startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
@@ -106,6 +105,10 @@ public class StreamService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (key == null || host == null) {
+            shutdown("Not paired with this PC yet");
+            return START_NOT_STICKY;
+        }
         if (!mic) {
             if (resultData == null) {
                 shutdown("Capture permission missing");
@@ -132,26 +135,30 @@ public class StreamService extends Service {
         }
 
         acquireLocks();
-        if (muteSpeaker) muteSpeaker();
+        if (muteSpeaker) {
+            muter = new SpeakerMuter(this, main);
+            muter.start();
+        }
         running = true;
         active = true;
         status = "Starting…";
         final boolean useMic = mic;
-        final String target = host;
+        final byte[] phoneId = store.phoneId();
+        final long session = store.nextSession();
         worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                streamLoop(target, useMic);
+                streamLoop(pcId, key, phoneId, session, useMic);
             }
         }, "audio-stream");
         worker.start();
         return START_NOT_STICKY;
     }
 
-    private void streamLoop(String target, boolean mic) {
+    private void streamLoop(byte[] pcId, byte[] key, byte[] phoneId, long session, boolean mic) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         AudioRecord rec = null;
-        DatagramSocket socket = null;
+        PcLink link = null;
         String endStatus = null;
         try {
             AudioFormat fmt = new AudioFormat.Builder()
@@ -179,72 +186,49 @@ public class StreamService extends Service {
                 throw new IllegalStateException("audio recorder did not initialize");
             }
 
-            InetAddress addr = InetAddress.getByName(target);
-            socket = new DatagramSocket();
-            socket.setTrafficClass(0xB8); // DSCP EF: ask Wi-Fi for voice-priority queueing
-            socket.setSendBufferSize(256 * 1024);
-            socket.setReceiveBufferSize(64 * 1024);
-            socket.setSoTimeout(500);
-
-            // Packet: "PAU2" | seq | chunk[seq] | chunk[seq - 8]  (the old copy repairs lost packets).
-            // The last 2.5 s of chunks are kept so the PC can ask for anything still missing.
-            byte[] pkt = new byte[8 + 2 * CHUNK_BYTES];
-            DatagramPacket dp = new DatagramPacket(pkt, pkt.length, addr, PORT);
-            final byte[][] history = new byte[HISTORY][CHUNK_BYTES];
-            final DatagramSocket sock = socket;
-            lastPcContact = 0;
-            Thread listener = new Thread(new Runnable() {
+            link = new PcLink(InetAddress.getByName(host), Link.PORT, pcId, key, phoneId, session, new PcLink.Host() {
                 @Override
-                public void run() {
-                    listenForPc(sock, history);
+                public List<InetAddress> searchTargets() {
+                    return Finder.broadcastTargets();
                 }
-            }, "pc-listener");
-            listener.start();
+
+                @Override
+                public void onMediaKey(int key) {
+                    pressMediaKey(key);
+                }
+            });
+            link.start();
 
             rec.startRecording();
-            int seq = 0;
-            long bytesSent = 0;
+            byte[] chunk = new byte[Link.CHUNK];
+            long chunks = 0;
             long lastReport = System.nanoTime();
-            boolean netError = false;
             String label = mic ? "microphone" : "phone audio";
-            status = "Streaming " + label + " to " + target;
-            updateNotification("Streaming " + label + " to " + target);
+            status = "Connecting to " + pcName + "…";
+            updateNotification("Streaming " + label + " to " + pcName);
 
             while (active) {
                 int got = 0;
-                while (got < CHUNK_BYTES && active) {
-                    int n = rec.read(pkt, 8 + got, CHUNK_BYTES - got, AudioRecord.READ_BLOCKING);
+                while (got < chunk.length && active) {
+                    int n = rec.read(chunk, got, chunk.length - got, AudioRecord.READ_BLOCKING);
                     if (n < 0) throw new IllegalStateException("audio read error " + n);
                     got += n;
                 }
                 if (!active) break;
-                synchronized (history) {
-                    buildPacket(pkt, seq, history, false);
-                    System.arraycopy(pkt, 8, history[seq & (HISTORY - 1)], 0, CHUNK_BYTES);
-                    sentSeq = seq;
-                }
-                seq++;
-                try {
-                    socket.send(dp);
-                    bytesSent += pkt.length;
-                    netError = false;
-                } catch (java.io.IOException e) {
-                    // Wi-Fi hiccup / network change: keep capturing, retry on next chunk.
-                    netError = true;
-                }
+                link.send(chunk);
+                chunks++;
                 long now = System.nanoTime();
                 if (now - lastReport >= 1_000_000_000L) {
-                    long kbps = bytesSent * 8 / 1000 * 1_000_000_000L / (now - lastReport);
-                    boolean pcOk = System.currentTimeMillis() - lastPcContact < 3000;
-                    if (netError) status = "Network unavailable, retrying…";
-                    else if (pcOk) status = "✓ PC is playing " + label + "  ·  " + kbps + " kbit/s";
-                    else status = "Sending to " + target + ", but the PC isn't answering. " +
-                            "Is Audio Bridge open on the PC? Try “Allow through Windows Firewall” there.";
-                    bytesSent = 0;
+                    long kbps = chunks * Link.AUDIO * 8 * 1_000_000L / (now - lastReport);
+                    if (link.answering()) status = "✓ " + pcName + " is playing " + label + "  ·  " + kbps + " kbit/s";
+                    else if (link.forgotten()) status = pcName + " no longer knows this phone. Tap Stop, then Start, to pair again.";
+                    else if (link.networkDown()) status = "No network. Audio continues as soon as Wi-Fi or USB is back.";
+                    else status = "Looking for " + pcName + "… Is Audio Bridge open on the PC? " +
+                                "If it is, click “Allow through Windows Firewall” there.";
+                    chunks = 0;
                     lastReport = now;
                 }
             }
-            listener.join(1000);
         } catch (Exception e) {
             endStatus = "Error: " + e.getMessage();
         } finally {
@@ -252,7 +236,7 @@ public class StreamService extends Service {
                 try { rec.stop(); } catch (Exception ignored) { }
                 rec.release();
             }
-            if (socket != null) socket.close();
+            if (link != null) link.close();
         }
         if (endStatus != null) {
             final String s = endStatus;
@@ -266,50 +250,15 @@ public class StreamService extends Service {
         }
     }
 
-    /** Fills the header and redundant chunk; pkt[8..] must already hold chunk[seq] unless fromHistory. */
-    private static void buildPacket(byte[] pkt, int seq, byte[][] history, boolean fromHistory) {
-        pkt[0] = 'P'; pkt[1] = 'A'; pkt[2] = 'U'; pkt[3] = '2';
-        pkt[4] = (byte) seq;
-        pkt[5] = (byte) (seq >>> 8);
-        pkt[6] = (byte) (seq >>> 16);
-        pkt[7] = (byte) (seq >>> 24);
-        if (fromHistory) System.arraycopy(history[seq & (HISTORY - 1)], 0, pkt, 8, CHUNK_BYTES);
-        System.arraycopy(history[(seq - REDUNDANCY) & (HISTORY - 1)], 0, pkt, 8 + CHUNK_BYTES, CHUNK_BYTES);
-    }
-
-    /** Handles messages from the PC: resend requests ("PAUN") and keep-alives ("PAUK"). */
-    private void listenForPc(DatagramSocket socket, byte[][] history) {
-        byte[] in = new byte[2048];
-        byte[] out = new byte[8 + 2 * CHUNK_BYTES];
-        DatagramPacket rx = new DatagramPacket(in, in.length);
-        while (active) {
-            try {
-                rx.setLength(in.length);
-                socket.receive(rx);
-            } catch (java.net.SocketTimeoutException e) {
-                continue;
-            } catch (Exception e) {
-                break; // socket closed
-            }
-            int n = rx.getLength();
-            if (n < 4 || in[0] != 'P' || in[1] != 'A' || in[2] != 'U') continue;
-            lastPcContact = System.currentTimeMillis();
-            if (in[3] != 'N' || n < 6) continue;
-            int count = Math.min((in[4] & 0xff) | ((in[5] & 0xff) << 8), (n - 6) / 4);
-            for (int i = 0; i < count; i++) {
-                int o = 6 + i * 4;
-                int s = (in[o] & 0xff) | ((in[o + 1] & 0xff) << 8) | ((in[o + 2] & 0xff) << 16) | ((in[o + 3] & 0xff) << 24);
-                synchronized (history) {
-                    int age = sentSeq - s;
-                    if (age < 0 || age >= HISTORY - 16) continue; // too old (or bogus)
-                    buildPacket(out, s, history, true);
-                }
-                try {
-                    socket.send(new DatagramPacket(out, out.length, rx.getAddress(), PORT));
-                } catch (Exception ignored) {
-                }
-            }
-        }
+    /** Same effect as the buttons on a headset: reaches whichever music app is in use. */
+    private void pressMediaKey(int key) {
+        int code = key == 1 ? KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                : key == 2 ? KeyEvent.KEYCODE_MEDIA_NEXT
+                : key == 3 ? KeyEvent.KEYCODE_MEDIA_PREVIOUS : 0;
+        if (code == 0) return;
+        AudioManager am = getSystemService(AudioManager.class);
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
     }
 
     private void stopWorker() {
@@ -325,36 +274,8 @@ public class StreamService extends Service {
             try { p.stop(); } catch (Exception ignored) { }
         }
         releaseLocks();
-        restoreSpeaker();
-    }
-
-    /**
-     * Silences the phone's own speaker/headphones. Android feeds the capture at full level
-     * independent of the media volume, so the PC still gets the complete signal.
-     */
-    private void muteSpeaker() {
-        try {
-            AudioManager am = getSystemService(AudioManager.class);
-            int v = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            if (v > 0) {
-                savedVolume = v;
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void restoreSpeaker() {
-        if (savedVolume < 0) return;
-        try {
-            AudioManager am = getSystemService(AudioManager.class);
-            // Only restore if the user didn't change the volume themselves while streaming.
-            if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, savedVolume, 0);
-            }
-        } catch (Exception ignored) {
-        }
-        savedVolume = -1;
+        if (muter != null) muter.stop();
+        muter = null;
     }
 
     private void shutdown(String finalStatus) {

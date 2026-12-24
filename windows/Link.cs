@@ -4,7 +4,7 @@
 // Audio  phone -> PC   "PAU3" | phoneId 8 | session 8 | seq 4 | AES-128-CTR(chunk[seq] + chunk[seq-8]) 960 | mac 16
 //                      CTR start block = session | seq | 00000000 (big-endian block counter)
 // Control PC -> phone  "PAC3" | session 8 | counter 8 | type 1 | payload | mac 16
-//                      type K = keep-alive, N = resend request (count 2, seq 4 each), M = media key (id 4, key 1)
+//                      type K = keep-alive, N = resend request (count 2, seq 4 each), M = media key (id 4, key 1; no longer sent)
 // Search phone -> PC   "PAUD3" | phoneId 8      PC -> phone  "PAUI" | pcId 8 | paired 1 | computer name
 //
 // Pairing (Bluetooth-style numeric comparison: ECDH P-256, the PC commits to its nonce first, both

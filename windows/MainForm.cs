@@ -54,7 +54,7 @@ namespace AudioBridge
     internal sealed class MainForm : Form
     {
         private static readonly int[] LatencyMs = { 300, 150, 60 };
-        private static readonly string[] LatencyNames = { "Music, 300 ms (smoothest)", "Balanced, 150 ms", "Low delay, 60 ms (video, USB)" };
+        private static readonly string[] LatencyNames = { "Music, 300 ms (grows if Wi-Fi stalls)", "Balanced, 150 ms", "Low delay, 60 ms (video, USB)" };
 
         private readonly JitterBuffer buffer = new JitterBuffer();
         private AudioReceiver receiver;
@@ -66,12 +66,8 @@ namespace AudioBridge
         private readonly ProgressBar level = new ProgressBar();
         private readonly ComboBox deviceBox = new ComboBox();
         private readonly ComboBox latencyBox = new ComboBox();
-        private readonly TrackBar volume = new TrackBar();
-        private readonly Label volumeLabel = new Label();
         private readonly CheckBox trayBox = new CheckBox();
         private readonly CheckBox startupBox = new CheckBox();
-        private readonly List<Button> mediaButtons = new List<Button>();
-        private readonly List<ToolStripItem> mediaItems = new List<ToolStripItem>();
         private readonly NotifyIcon tray = new NotifyIcon();
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private readonly Dictionary<string, string> settings = new Dictionary<string, string>();
@@ -127,14 +123,6 @@ namespace AudioBridge
             statsLabel.AutoSize = true;
             statsLabel.ForeColor = SystemColors.GrayText;
 
-            var keys = new FlowLayoutPanel();
-            keys.AutoSize = true;
-            keys.WrapContents = false;
-            AddMediaButton(keys, "Previous", AudioReceiver.MediaKey.Previous);
-            AddMediaButton(keys, "Play / Pause", AudioReceiver.MediaKey.PlayPause);
-            AddMediaButton(keys, "Next", AudioReceiver.MediaKey.Next);
-            AddRow(grid, 5, "Phone music", keys);
-
             level.Maximum = 100;
             level.Size = new Size(290, 10);
             AddRow(grid, 4, "Level", level);
@@ -162,22 +150,6 @@ namespace AudioBridge
             latencyBox.SelectedIndex = Clamp(ParseInt(Get("buffer", "0"), 0), 0, 2);
             latencyBox.SelectedIndexChanged += delegate { ApplyLatency(); Set("buffer", latencyBox.SelectedIndex.ToString()); };
             AddRow(grid, 8, "Buffer", latencyBox);
-
-            var volPanel = new FlowLayoutPanel();
-            volPanel.AutoSize = true;
-            volPanel.WrapContents = false;
-            volPanel.Margin = Padding.Empty;
-            volume.Minimum = 0;
-            volume.Maximum = 150;
-            volume.TickFrequency = 25;
-            volume.Width = 230;
-            volume.Value = Clamp(ParseInt(Get("volume", "100"), 100), 0, 150);
-            volume.ValueChanged += delegate { ApplyVolume(); Set("volume", volume.Value.ToString()); };
-            volumeLabel.AutoSize = true;
-            volumeLabel.Margin = new Padding(3, 8, 3, 0);
-            volPanel.Controls.Add(volume);
-            volPanel.Controls.Add(volumeLabel);
-            AddRow(grid, 9, "Volume", volPanel);
 
             trayBox.Text = "Minimize to system tray";
             trayBox.AutoSize = true;
@@ -213,10 +185,6 @@ namespace AudioBridge
             var menu = new ContextMenuStrip();
             menu.Items.Add("Show", null, delegate { ShowFromTray(); });
             menu.Items.Add(new ToolStripSeparator());
-            AddMediaItem(menu, "Play / Pause", AudioReceiver.MediaKey.PlayPause);
-            AddMediaItem(menu, "Next song", AudioReceiver.MediaKey.Next);
-            AddMediaItem(menu, "Previous song", AudioReceiver.MediaKey.Previous);
-            menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Forget paired phones", null, delegate { ForgetPhones(); });
             menu.Items.Add("Exit", null, delegate { Close(); });
             tray.ContextMenuStrip = menu;
@@ -225,7 +193,6 @@ namespace AudioBridge
             tray.DoubleClick += delegate { ShowFromTray(); };
 
             ApplyLatency();
-            ApplyVolume();
             ipLabel.Text = LocalAddresses();
 
             receiver = new AudioReceiver(buffer, PcId(), port);
@@ -258,23 +225,6 @@ namespace AudioBridge
         {
             try { if (!IsDisposed && IsHandleCreated) BeginInvoke(action); }
             catch (InvalidOperationException) { }               // closing
-        }
-
-        // ---- controlling the phone's music ----
-
-        private void AddMediaButton(Control parent, string text, AudioReceiver.MediaKey key)
-        {
-            var b = new Button();
-            b.Text = text;
-            b.AutoSize = true;
-            b.Click += delegate { receiver.SendMediaKey(key); };
-            parent.Controls.Add(b);
-            mediaButtons.Add(b);
-        }
-
-        private void AddMediaItem(ContextMenuStrip menu, string text, AudioReceiver.MediaKey key)
-        {
-            mediaItems.Add(menu.Items.Add(text, null, delegate { receiver.SendMediaKey(key); }));
         }
 
         // ---- paired phones; keys are encrypted for this Windows user ----
@@ -372,12 +322,12 @@ namespace AudioBridge
             grid.Controls.Add(value, 1, row);
         }
 
-        private void ApplyLatency() { buffer.TargetMs = LatencyMs[latencyBox.SelectedIndex]; }
-
-        private void ApplyVolume()
+        private void ApplyLatency()
         {
-            buffer.VolumePercent = volume.Value;
-            volumeLabel.Text = volume.Value + "%";
+            int ms = LatencyMs[latencyBox.SelectedIndex];
+            // For music a longer delay costs nothing; the other two are for video, where it would.
+            // 2 s is the most that works: the phone keeps the last 2.5 s for resending.
+            buffer.SetTarget(ms, latencyBox.SelectedIndex == 0 ? 2000 : ms);
         }
 
         private void RestartPlayer()
@@ -423,16 +373,14 @@ namespace AudioBridge
             }
             long dropouts = buffer.Underruns + (player != null ? player.DeviceStarved : 0);
             statsLabel.Text = string.Format(
-                "48 kHz uncompressed, encrypted → {0}\nbuffer {1} ms · clock {2:+0;-0;0} ppm\nrepaired {3} · resent {4} · lost {5} · dropouts {6}",
+                "48 kHz uncompressed{8} → {0}\nbuffer {1} of {2} ms · longest network pause {3} ms\nrepaired {4} · resent {5} · lost {6} · dropouts {7}",
                 player == null || !player.Open ? "output idle" : player.FloatOutput ? "32-bit float" : "16-bit",
-                from != null ? buffer.BufferedMs : 0, from != null ? buffer.DriftPpm : 0,
-                buffer.Recovered, buffer.Resent, buffer.Concealed, dropouts);
+                from != null ? buffer.BufferedMs : 0, buffer.TargetMs, receiver.LongestGap,
+                buffer.Recovered, buffer.Resent, buffer.Concealed, dropouts, receiver.OlderApp ? "" : ", encrypted");
             int peak = from != null ? buffer.Peak : 0;
             level.Value = Clamp((int)(Math.Sqrt(peak / 32767.0) * 100), 0, 100);
             string tip = from != null ? "Audio Bridge – playing from " + from : "Audio Bridge – waiting";
             tray.Text = tip.Length > 63 ? tip.Substring(0, 62) + "…" : tip;     // Windows allows 63 characters
-            foreach (Button b in mediaButtons) b.Enabled = from != null;
-            foreach (ToolStripItem m in mediaItems) m.Enabled = from != null;
         }
 
         private static string LocalAddresses()

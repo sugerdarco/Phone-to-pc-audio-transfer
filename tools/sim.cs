@@ -19,7 +19,11 @@ static class Sim
         var rnd = new Random(7);
 
         var jb = new JitterBuffer();
-        jb.TargetMs = targetMs;
+        // optional: "stall=900" = the network stops for 900 ms every 30 s (and drops what overflows),
+        // "max=1500" = let the delay grow up to 1500 ms like the Music setting does
+        double stallMs = 0; int maxMs = targetMs;
+        foreach (string a in args) { if (a.StartsWith("stall=")) stallMs = double.Parse(a.Substring(6)); if (a.StartsWith("max=")) maxMs = int.Parse(a.Substring(4)); }
+        jb.SetTarget(targetMs, maxMs);
         double simNow = 0;
         jb.Clock = delegate { return (int)(simNow * 1000); };
         bool inOrder = args.Length > 4 && args[4] == "inorder";
@@ -55,6 +59,12 @@ static class Sim
         {
             double t = s * CF / senderRate;
             if (t > stallUntil && rnd.NextDouble() < 0.002) stallUntil = t + 0.15;
+            double inStall = t % 30 - 20;                   // stalls at 20 s, 50 s, 80 s ...
+            if (stallMs > 0 && inStall >= 0 && inStall < stallMs / 1000)
+            {
+                stallUntil = Math.Max(stallUntil, t - inStall + stallMs / 1000);
+                if (rnd.NextDouble() < 0.5) { dropped++; continue; }    // queues overflow while nothing gets through
+            }
             double at = Math.Max(t, stallUntil) + 0.002 + -Math.Log(1 - rnd.NextDouble()) * 0.008;
             if (inOrder && queue.Count > 0) at = Math.Max(at, queue[queue.Count - 1].At); // real Wi-Fi keeps order
             if (rnd.NextDouble() * 100 < lossPct) { dropped++; continue; }
@@ -112,11 +122,12 @@ static class Sim
                 double e = output[start + i] - fit;
                 sig += fit * fit; res += e * e;
             }
-            double snr = 10 * Math.Log10(sig / Math.Max(res, 1e-30));
+            double snr = sig < 1e-3 ? 0 : 10 * Math.Log10(sig / Math.Max(res, 1e-30));
             windows++; sum += snr; worst = Math.Min(worst, snr);
             if (snr < 60) bad++;
         }
         Console.WriteLine("sim {0}s, loss {1}%, drift {2} ppm, buffer {3} ms", seconds, lossPct, driftPpm, targetMs);
+        Console.WriteLine("  delay setting at the end {0} ms", jb.TargetMs);
         Console.WriteLine("  packets dropped by network: {0}, resend requests: {1}", dropped, nackCount);
         Console.WriteLine("  repaired(redundant) {0}, resent {1}, still lost {2}, underruns {3}, jumps {4}",
             jb.Recovered, jb.Resent, jb.Concealed, jb.Underruns, jb.Jumps);

@@ -1,13 +1,12 @@
 package com.phonetopc.audiobridge;
 
 import java.net.InetAddress;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
 /**
  * Runs the phone app's own networking classes on a desktop JVM against "linktest serve" (the PC app's
- * own code): search, pairing, encrypted audio with packet loss repair, media keys, and finding the PC
+ * own code): search, pairing, encrypted audio with packet loss repair, and finding the PC
  * again at a new address. Usage: java InteropPhone port seconds
  */
 public final class InteropPhone {
@@ -33,10 +32,9 @@ public final class InteropPhone {
             master = p.master;
         }
 
-        final List<Integer> keys = Collections.synchronizedList(new ArrayList<Integer>());
         // Starts with a wrong address: the link must find the PC by itself through searchTargets().
         PcLink link = new PcLink(InetAddress.getByName("192.0.2.1"), port, pcId, master, phoneId,
-                System.currentTimeMillis() << 16, host(pc, keys));
+                System.currentTimeMillis() << 16, host(pc));
         link.start();
         byte[] chunk = new byte[Link.CHUNK];
         long start = System.nanoTime();
@@ -51,15 +49,14 @@ public final class InteropPhone {
             if (wait > 1000000) Thread.sleep(wait / 1000000);
         }
         boolean answering = link.answering();
-        System.out.println("target " + link.target() + ", media keys " + keys);
+        System.out.println("target " + link.target());
         link.close();
         check(link.target().equals(pc), "found the PC at its new address");
         check(answering, "PC keep-alives verified");
-        check(keys.size() == 1 && keys.get(0) == 2, "media key arrived exactly once");
         System.out.println("PHONE PASSED");
     }
 
-    private static PcLink.Host host(final InetAddress pc, final List<Integer> keys) {
+    private static PcLink.Host host(final InetAddress pc) {
         return new PcLink.Host() {
             @Override
             public List<InetAddress> searchTargets() {
@@ -68,7 +65,6 @@ public final class InteropPhone {
 
             @Override
             public void onMediaKey(int key) {
-                keys.add(key);
             }
         };
     }

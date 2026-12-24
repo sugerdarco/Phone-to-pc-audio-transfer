@@ -11,7 +11,7 @@ The audio is sent uncompressed and plays back on the PC exactly as captured.
 ## Download
 
 Get **AudioBridge.apk** and **AudioBridge.exe** from the [latest release](../../releases/tag/latest).
-Every push to `main` rebuilds both. Update both apps together.
+Every push to `main` rebuilds both. The PC app also works with older phone apps.
 
 ## Use
 
@@ -31,7 +31,6 @@ Windows treats USB tethering as a new "Public" network and blocks the app there 
 
 - **Quick Settings tile:** tap "Add a button to Quick Settings" in the phone app, then start and stop from the notification shade. Android still shows its capture prompt at every start.
 - **Switching between Wi-Fi and USB:** the stream finds the PC again by itself, usually within a few seconds, without a new prompt.
-- **Controlling the phone's music from the PC:** Previous, Play / Pause and Next are in the PC window and in the tray menu.
 - **Start with Windows:** tick it in the PC app; it then starts hidden in the tray.
 - **Output device:** if the chosen device is unplugged, the PC plays on the default one and moves back when it returns. With no phone streaming, the sound device is released so the PC can go to sleep.
 - **Forget paired phones:** in the tray menu.
@@ -43,15 +42,15 @@ Windows treats USB tethering as a new "Public" network and blocks the app there 
 - **No clicks from clock drift:** the phone and PC clocks never run at exactly the same speed. Instead of dropping samples, the PC uses a 64-tap windowed-sinc resampler and adjusts speed by at most ±0.05%, which you can't hear.
 - **Clean output:** the PC sends 32-bit float to Windows, from a "Pro Audio" priority thread with a 120 ms device queue.
 - Offline test (`tools/sim.cs`): 5% packet loss, Wi-Fi stalls and ±300 ppm clock drift gave 0 dropouts and a noise floor of about −90 dB (the 16-bit limit).
-- **Volume above 100%** goes through a look-ahead limiter, so loud songs don't crackle. At 100% and below, normal music isn't touched.
 - **Mute phone speaker while streaming** keeps the phone's media volume at 0, also after volume keys are pressed or headphones are connected, and restores it when you stop. The PC still gets full volume, because Android captures the audio before the phone's volume is applied.
-- The **Buffer** setting on the PC: **Music, 300 ms** (the default and the smoothest), Balanced 150 ms, or Low delay 60 ms (for video over USB).
+- The **Buffer** setting on the PC: **Music, 300 ms** (the default; if the Wi-Fi freezes for longer, it grows by itself up to 2 s, so the same freeze isn't heard twice), Balanced 150 ms, or Low delay 60 ms (for video over USB).
 - Apps that opt out of capture stay silent. That includes some DRM video apps and calls. This is an Android restriction.
 
 ## Security
 
-- Only paired phones can play on the PC, and the audio is encrypted (AES-128-CTR with HMAC-SHA256). Changed, forged or replayed packets are dropped in both directions.
+- With the current phone app, audio is encrypted (AES-128-CTR with HMAC-SHA256) and only paired phones can play. Changed, forged or replayed packets are dropped in both directions.
 - Pairing uses an ECDH P-256 key exchange. The six-digit code shows that nobody sits in between, so do compare it.
+- Older phone apps (build 4 and before) still work, but without pairing or encryption. This also means that any device on the same network can play audio on the PC while no other phone is streaming.
 - The PC stores the keys encrypted for your Windows account, the phone in the app's private storage.
 
 ## Protocol

@@ -1,6 +1,7 @@
 // Test tool for the phone <-> PC link. Build and run the self-test with tools\test.bat, or:
 //   linktest selftest                      automated checks, exit code 0 = all passed
-//   linktest phone [ip] [seconds] [loss%]  pretend to be a phone: pair with the PC app and play a tone
+//   linktest phone [ip] [seconds] [loss%] [old] [quiet]   pretend to be a phone and play a tone on the PC app;
+//                                          old = like build 4 (no pairing), quiet = almost silent
 //   linktest serve [port] [seconds]        pretend to be the PC app, allow any phone (used with InteropPhone.java)
 using System;
 using System.Collections.Generic;
@@ -20,18 +21,17 @@ sealed class FakePhone : IDisposable
     public byte[] Master;
     public string Code;
     public int KeepAlives, Resent, Dropped, BadControl;
-    public readonly List<int> MediaKeys = new List<int>();
     public long Session = DateTime.UtcNow.Ticks;
     public uint Seq;
     public double Loss;
     public byte[] LastSent;
+    public int OlderVersion;            // 1 or 2 = behave like an app from before build 5
 
     private readonly IPEndPoint pc;
     private UdpClient udp = NewSocket();
     private AudioCipher cipher;
     private HMACSHA256 controlMac;
     private long lastCounter;
-    private readonly HashSet<uint> seenIds = new HashSet<uint>();
     private readonly Random rnd = new Random(5);
 
     public FakePhone(IPEndPoint pc, byte[] id) { this.pc = pc; Id = id; }
@@ -47,7 +47,7 @@ sealed class FakePhone : IDisposable
         controlMac = new HMACSHA256(Link.Derive(master, "control mac", new byte[0], 32));
     }
 
-    private byte[] Ask(byte[] q, string magic, int tries)
+    public byte[] Ask(byte[] q, string magic, int tries)
     {
         for (int i = 0; i < tries; i++)
         {
@@ -108,18 +108,25 @@ sealed class FakePhone : IDisposable
         }
     }
 
+    public static double Amplitude = 6000;
+
     private static byte[] Tone(long seq)
     {
         var b = new byte[480];
         for (int k = 0; k < 120; k++)
         {
-            short v = seq < 0 ? (short)0 : (short)(Math.Sin(2 * Math.PI * 440 * ((seq * 120 + k) % 48000) / 48000) * 6000);
+            short v = seq < 0 ? (short)0 : (short)(Math.Sin(2 * Math.PI * 440 * ((seq * 120 + k) % 48000) / 48000) * Amplitude);
             b[k * 4] = b[k * 4 + 2] = (byte)v; b[k * 4 + 1] = b[k * 4 + 3] = (byte)(v >> 8);
         }
         return b;
     }
 
-    public byte[] Packet(uint seq) { return cipher.Seal(Id, Session, seq, Link.Concat(Tone(seq), Tone((long)seq - 8))); }
+    public byte[] Packet(uint seq)
+    {
+        if (OlderVersion == 2) return Link.Concat(Link.Ascii("PAU2"), BitConverter.GetBytes(seq), Tone(seq), Tone((long)seq - 8));
+        if (OlderVersion == 1) return Link.Concat(Link.Ascii("PAU1"), BitConverter.GetBytes(seq), Tone(seq * 2), Tone(seq * 2 + 1));
+        return cipher.Seal(Id, Session, seq, Link.Concat(Tone(seq), Tone((long)seq - 8)));
+    }
 
     public void SendRaw(byte[] p) { udp.Send(p, p.Length, pc); }
 
@@ -129,7 +136,7 @@ sealed class FakePhone : IDisposable
         uint first = Seq;
         while (sw.Elapsed.TotalSeconds < seconds)
         {
-            while ((Seq - first) * 2.5 <= sw.Elapsed.TotalMilliseconds)
+            while ((Seq - first) * (OlderVersion == 1 ? 5 : 2.5) <= sw.Elapsed.TotalMilliseconds)
             {
                 byte[] p = Packet(Seq++);
                 if (rnd.NextDouble() * 100 < Loss) { Dropped++; continue; }
@@ -147,6 +154,13 @@ sealed class FakePhone : IDisposable
 
     private void OnControl(byte[] m)
     {
+        if (OlderVersion > 0)
+        {
+            if (Link.IsMagic(m, m.Length, "PAUK")) KeepAlives++;
+            if (OlderVersion == 2 && Link.IsMagic(m, m.Length, "PAUN"))
+                for (int i = 0; i < BitConverter.ToUInt16(m, 4); i++) { SendRaw(Packet(BitConverter.ToUInt32(m, 6 + 4 * i))); Resent++; }
+            return;
+        }
         if (!Link.IsMagic(m, m.Length, "PAC3") || m.Length < 21 + 16) return;
         int body = m.Length - 16;
         long counter = BitConverter.ToInt64(m, 12);
@@ -154,7 +168,6 @@ sealed class FakePhone : IDisposable
             || BitConverter.ToInt64(m, 4) != Session || counter <= lastCounter) { BadControl++; return; }
         lastCounter = counter;
         if (m[20] == 'K') KeepAlives++;
-        if (m[20] == 'M' && seenIds.Add(BitConverter.ToUInt32(m, 21))) MediaKeys.Add(m[25]);
         if (m[20] == 'N')
             for (int i = 0; i < BitConverter.ToUInt16(m, 21); i++)
                 if (rnd.NextDouble() * 100 >= Loss) { SendRaw(Packet(BitConverter.ToUInt32(m, 23 + 4 * i))); Resent++; }
@@ -197,46 +210,9 @@ static class LinkTest
         string mode = args.Length > 0 ? args[0] : "selftest";
         if (mode == "phone") return Phone(args);
         if (mode == "serve") return Serve(args);
-        Limits();
         Protocol();
         Console.WriteLine(failures == 0 ? "ALL PASSED" : failures + " FAILED");
         return failures == 0 ? 0 : 1;
-    }
-
-    static void Limits()
-    {
-        Console.WriteLine("Limiter");
-        var rnd = new Random(3);
-        var a = new float[48000 * 2];
-        for (int i = 0; i < a.Length; i++) a[i] = (float)(rnd.NextDouble() * 1.9 - 0.95);
-        var b = (float[])a.Clone();
-        var lim = new Limiter();
-        for (int at = 0; at < 48000; at += 960) { var x = new float[1920]; Array.Copy(b, at * 2, x, 0, 1920); lim.Process(x, 960, 1f); Array.Copy(x, 0, b, at * 2, 1920); }
-        bool exact = true;
-        for (int i = 127 * 2; i < b.Length; i++) if (b[i] != a[i - 127 * 2]) exact = false;
-        Check(exact, "normal volume passes bit-exact");
-
-        // 150% volume, bursts: never above the ceiling, and no sudden gain steps.
-        float max = 0, worstStep = 0, prev = 1;
-        var y = new float[1920];
-        for (int block = 0; block < 200; block++)
-        {
-            for (int i = 0; i < 960; i++)
-            {
-                double amp = (block / 10) % 2 == 0 ? 1.5 : 0.3;
-                y[i * 2] = (float)(amp * Math.Sin(2 * Math.PI * 100 * (block * 960 + i) / 48000.0));
-                y[i * 2 + 1] = (float)(amp * 0.5);          // constant, so its level shows the gain
-            }
-            lim.Process(y, 960, 0.98f);
-            for (int i = 0; i < 960; i++)
-            {
-                max = Math.Max(max, Math.Max(Math.Abs(y[i * 2]), Math.Abs(y[i * 2 + 1])));
-                if (block % 10 > 0) worstStep = Math.Max(worstStep, Math.Abs(y[i * 2 + 1] / prev - 1));
-                prev = y[i * 2 + 1];
-            }
-        }
-        Check(max <= 0.98f + 1e-5f && max > 0.9f, "boosted peaks stay at or below the ceiling (max " + max.ToString("F4") + ")");
-        Check(worstStep < 0.01f, "gain moves smoothly (largest step " + (worstStep * 100).ToString("F3") + "%)");
     }
 
     static void Protocol()
@@ -276,11 +252,6 @@ static class LinkTest
             Check(jb.Underruns == 0 && jb.Concealed == 0, "5% loss fully repaired (dropped " + phone.Dropped + ", repaired " + jb.Recovered + ", resent " + phone.Resent + ")");
             Check(phone.KeepAlives >= 4 && phone.BadControl == 0, "PC keep-alives verified: " + phone.KeepAlives);
             Check(Math.Abs(peak[0] - 6000 / 32768f) < 0.01, "decrypted tone has the right level");
-
-            rx.SendMediaKey(AudioReceiver.MediaKey.Next);
-            rx.SendMediaKey(AudioReceiver.MediaKey.PlayPause);
-            phone.Stream(0.5);
-            Check(phone.MediaKeys.Count == 2 && phone.MediaKeys.Contains(1) && phone.MediaKeys.Contains(2), "media keys arrive exactly once");
 
             long under = jb.Underruns, lost = jb.Concealed;
             phone.SwitchNetwork();
@@ -337,6 +308,29 @@ static class LinkTest
             saved.LastSession = phone.Session;
         }
 
+        // Phone apps from before pairing and encryption still play.
+        foreach (int version in new int[] { 2, 1 })
+        {
+            jb = new JitterBuffer();
+            using (var rx = new AudioReceiver(jb, pcId, port))
+            using (var phone = new FakePhone(pc, Link.Random(8)))
+            {
+                rx.Start();
+                peak[0] = 0;
+                Puller(jb, delegate { return go; }, peak);
+                byte[] r = phone.Ask(Link.Ascii("PAUD"), "PAUH", 5);
+                phone.OlderVersion = version;
+                phone.Loss = version == 2 ? 5 : 0;
+                phone.Stream(3);
+                Check(r != null && rx.OlderApp && phone.KeepAlives > 0 && jb.BufferedMs > 150 && jb.Concealed == 0 && jb.Underruns == 0
+                      && Math.Abs(peak[0] - 6000 / 32768f) < 0.01,
+                      "older phone app (PAU" + version + ") is found and plays, " + (version == 2 ? "5% loss repaired" : "nothing lost"));
+                phone.SwitchNetwork(); phone.Seq = 0;
+                phone.Stream(1);
+                Check(jb.BufferedMs > 100, "older phone app (PAU" + version + ") plays again after a restart");
+            }
+        }
+
         // The PC app restarts while the phone keeps streaming.
         jb = new JitterBuffer();
         using (var rx = new AudioReceiver(jb, pcId, port))
@@ -370,6 +364,14 @@ static class LinkTest
         using (var phone = new FakePhone(pc, stored != null ? Link.Slice(stored, 0, 8) : Link.Random(8)))
         {
             phone.Loss = args.Length > 3 ? double.Parse(args[3]) : 0;
+            if (Array.IndexOf(args, "quiet") > 0) FakePhone.Amplitude = 10;
+            if (Array.IndexOf(args, "old") > 0)
+            {
+                phone.OlderVersion = 2;
+                phone.Stream(seconds);
+                Console.WriteLine("Old app: sent {0}, dropped {1}, resent {2}, keep-alives {3}", phone.Seq, phone.Dropped, phone.Resent, phone.KeepAlives);
+                return 0;
+            }
             byte[] s = phone.Search();
             if (s == null) { Console.WriteLine("No PC answered at " + pc); return 1; }
             Console.WriteLine("Found " + Encoding.UTF8.GetString(s, 9, s.Length - 9) + (s[8] == 1 ? " (paired)" : ""));
@@ -381,8 +383,8 @@ static class LinkTest
                 File.WriteAllBytes(keyFile, Link.Concat(phone.Id, phone.Master));
             }
             phone.Stream(seconds);
-            Console.WriteLine("Sent {0}, dropped {1} on purpose, resent {2}, keep-alives {3}, media keys [{4}]",
-                phone.Seq, phone.Dropped, phone.Resent, phone.KeepAlives, string.Join(",", phone.MediaKeys));
+            Console.WriteLine("Sent {0}, dropped {1} on purpose, resent {2}, keep-alives {3}",
+                phone.Seq, phone.Dropped, phone.Resent, phone.KeepAlives);
         }
         return 0;
     }
@@ -412,7 +414,7 @@ static class LinkTest
                 maxLost = Math.Max(maxLost, jb.Concealed);
                 maxUnder = Math.Max(maxUnder, jb.Underruns);
                 recovered = Math.Max(recovered, jb.Recovered);
-                if (!sent && rx.Packets > 800) { rx.SendMediaKey(AudioReceiver.MediaKey.Next); sent = true; }
+                if (rx.Packets > 800) sent = true;
             }
             Console.WriteLine("packets {0}, rejected {1}, buffer {2} ms, repaired {3}, lost {4}, peak {5:F3}",
                 rx.Packets, rx.Rejected, best, recovered, maxLost, peak[0]);

@@ -31,8 +31,9 @@ namespace AudioBridge
         private const int InSize = 8192, InMask = InSize - 1;
         private const int FadeFrames = 480;                 // 10 ms
         private const double MaxDeviation = 0.0005;         // +/-500 ppm
-        private const int MaxNackTries = 8;
-        private const int NackIntervalMs = 25;
+        private const int NackIntervalMs = 25;              // doubles with every try, up to the maximum
+        private const int MaxNackIntervalMs = 200;
+        private const int MaxNacksPerRound = 20;            // so catching up doesn't choke a weak Wi-Fi
         private const int FirstNackDelayMs = 15;
 
         /// <summary>Millisecond clock (replaceable for offline simulation).</summary>
@@ -64,12 +65,14 @@ namespace AudioBridge
         private int blocksSincePrime;
         private double ratio = 1.0;
         private int targetFrames = 300 * 48;
+        private int baseFrames = 300 * 48, maxFrames = 300 * 48;
+        private const int StallMarginMs = 250, LongestStallMs = 3000;
+        private bool stalled;               // ran dry; stalledTick says when
+        private int stalledTick;
         private int fadeIn, fadeOut;
         private bool jumpAfterFade;
-        private float gain = 1f;
         private float lastOutL, lastOutR;
 
-        public volatile int VolumePercent = 100;
         public long Underruns, Recovered, Resent, Concealed, Jumps;
         public volatile int Peak;           // 0..32767
         public volatile float DriftPpm;
@@ -113,9 +116,32 @@ namespace AudioBridge
 
         private static int Idx(long seq) { return (int)(((seq % Slots) + Slots) % Slots); }
 
+        /// <summary>Sets a fixed delay. For one that grows when needed use SetTarget.</summary>
         public int TargetMs
         {
-            set { lock (gate) { targetFrames = value * 48; avgLag = -1; } }
+            get { lock (gate) return targetFrames / 48; }
+            set { SetTarget(value, value); }
+        }
+
+        /// <summary>
+        /// Starts with a delay of ms. When the network pauses for longer than that, the delay grows
+        /// to the length of that pause plus a margin (up to maxMs), so the next one can't be heard.
+        /// </summary>
+        public void SetTarget(int ms, int maxMs)
+        {
+            lock (gate) { targetFrames = baseFrames = ms * 48; maxFrames = maxMs * 48; avgLag = -1; }
+        }
+
+        /// <summary>A new phone or session: forget what earlier networks were like, count from zero.</summary>
+        public void NewSession()
+        {
+            lock (gate)
+            {
+                Reset();
+                targetFrames = baseFrames;
+                stalled = false;
+                Underruns = Recovered = Resent = Concealed = Jumps = 0;
+            }
         }
 
         public int BufferedMs
@@ -135,7 +161,6 @@ namespace AudioBridge
                 started = false; highest = -1; primed = false; avgLag = -1; ratio = 1.0;
                 concealRun = 0; fadeOut = 0; jumpAfterFade = false;
                 for (int i = 0; i < Slots; i++) { slotSeq[i] = -1; nackSeq[i] = -1; }
-                Underruns = Recovered = Resent = Concealed = Jumps = 0;
             }
         }
 
@@ -153,6 +178,13 @@ namespace AudioBridge
                 if (redundantOffset >= 0 && seq - RedundancyDistance >= sessionStart)
                     Store(seq - RedundancyDistance, buf, redundantOffset, true);
                 if (seq > highest) highest = seq;
+                if (stalled)
+                {
+                    // The pause lasted as long as the buffer did, plus the wait since it ran dry.
+                    stalled = false;
+                    int waited = Clock() - stalledTick;
+                    if (waited < LongestStallMs) targetFrames = Math.Max(targetFrames, Math.Min(maxFrames, targetFrames + (waited + StallMarginMs) * 48));
+                }
 
                 if (!primed)
                 {
@@ -209,15 +241,18 @@ namespace AudioBridge
                 long from = primed ? playSeq + 1 : Math.Max(sessionStart, highest - Slots / 2);
                 long to = highest - 2; // tolerate a little reordering
                 int now = Clock(), n = 0;
-                for (long s = from; s <= to && n < output.Length; s++)
+                int limit = Math.Min(output.Length, MaxNacksPerRound);
+                for (long s = from; s <= to && n < limit; s++)
                 {
                     int i = Idx(s);
                     if (slotSeq[i] == s) continue;
                     // First noticed: give it 15 ms to arrive late/out of order before asking.
-                    if (nackSeq[i] != s) { nackSeq[i] = s; nackTries[i] = 0; nackTick[i] = now - NackIntervalMs + FirstNackDelayMs; }
-                    if (nackTries[i] >= MaxNackTries || now - nackTick[i] < NackIntervalMs) continue;
-                    nackTries[i]++;
-                    nackTick[i] = now;
+                    if (nackSeq[i] != s) { nackSeq[i] = s; nackTries[i] = 0; nackTick[i] = now + FirstNackDelayMs; }
+                    if (now - nackTick[i] < 0) continue;
+                    // Keeps asking until the audio is due.
+                    int wait = Math.Min(MaxNackIntervalMs, NackIntervalMs << Math.Min((int)nackTries[i], 5));
+                    if (nackTries[i] < 255) nackTries[i]++;
+                    nackTick[i] = now + wait;           // earliest next try
                     output[n++] = unchecked((uint)s);
                 }
                 return n;
@@ -228,7 +263,6 @@ namespace AudioBridge
         public void Pull(float[] dst, int frames)
         {
             float peak = 0;
-            float targetGain = VolumePercent / 100f;
             lock (gate)
             {
                 if (!primed)
@@ -279,6 +313,8 @@ namespace AudioBridge
                         {
                             primed = false;          // network underrun: fade out, re-buffer
                             Underruns++;
+                            stalled = true;
+                            stalledTick = Clock();
                             FadeTail(dst, i, frames);
                             Peak = (int)(Math.Min(1f, peak) * 32767);
                             return;
@@ -309,7 +345,7 @@ namespace AudioBridge
                     }
                     pos += ratio;
 
-                    float g = gain += (targetGain - gain) * 0.002f;
+                    float g = 1f;
                     if (fadeIn > 0) { g *= 1f - (float)fadeIn / FadeFrames; fadeIn--; }
                     if (fadeOut > 0) { g *= (float)fadeOut / FadeFrames; fadeOut--; }
                     else if (jumpAfterFade) g = 0;
@@ -379,7 +415,6 @@ namespace AudioBridge
     internal sealed class AudioReceiver : IDisposable
     {
         public const int DefaultPort = 45999;
-        public enum MediaKey { PlayPause = 1, Next = 2, Previous = 3 }
 
         private const int SIO_UDP_CONNRESET = -1744830452;
         private const int StaleMs = 1000;                   // silence after which a stream counts as interrupted
@@ -399,6 +434,8 @@ namespace AudioBridge
         public readonly int Port;
         public readonly PairingHost Pairing;
         public long Packets, Rejected;
+        /// <summary>Longest pause between packets in this session, in ms. Shows how the network behaves.</summary>
+        public volatile int LongestGap;
         public volatile string Error;
 
         /// <summary>A phone was paired or started a new session: save it. Fires on the network thread.</summary>
@@ -506,13 +543,49 @@ namespace AudioBridge
                         reply = Link.Concat(Link.Ascii("PAUI"), pcId, new byte[] { (byte)(known ? 1 : 0) }, name);
                     }
                     else if (Link.IsMagic(buf, n, "PAP")) reply = Pairing.Handle(buf, n);
-                    else if (Link.IsMagic(buf, n, "PAU1") || Link.IsMagic(buf, n, "PAU2"))
-                        Error = "The phone app is outdated. Install the new AudioBridge.apk.";
+                    else if (Link.IsMagic(buf, n, "PAU2") && n == 8 + Link.PlainBytes) OnOlderAudio(buf, 1, (IPEndPoint)from);
+                    else if (Link.IsMagic(buf, n, "PAU1") && n == 8 + Link.PlainBytes) OnOlderAudio(buf, 2, (IPEndPoint)from);
+                    else if (n == 4 && Link.IsMagic(buf, n, "PAUD")) reply = Link.Concat(Link.Ascii("PAUH"), name);
                     if (reply != null) udp.SendTo(reply, from);
                 }
                 catch (SocketException) { }
                 catch (ObjectDisposedException) { break; }
                 catch (System.Security.Cryptography.CryptographicException) { }
+            }
+        }
+
+        // Phone apps up to build 4: same audio, but without pairing and encryption.
+        //   "PAU2" | seq 4 | chunk[seq] | chunk[seq-8]     "PAU1" | seq 4 | two chunks in a row, no resends
+        private readonly PairedPhone older = new PairedPhone(new byte[Link.IdBytes], new byte[32], "Android phone (older app)", 0);
+
+        /// <summary>The current phone runs an app version without encryption.</summary>
+        public bool OlderApp { get { return current == older; } }
+
+        private void OnOlderAudio(byte[] buf, int chunksPerPacket, IPEndPoint from)
+        {
+            int now = Environment.TickCount;
+            IPEndPoint to = sender;
+            bool stale = current == null || now - lastPacketTick > StaleMs;
+            bool same = current == older && to != null && to.Address.Equals(from.Address);
+            if (!stale && !same) return;                                  // one phone at a time
+
+            long raw = (long)BitConverter.ToUInt32(buf, 4) * chunksPerPacket;
+            // Its port changes and its numbers start over whenever Start is tapped.
+            bool restarted = !same || !from.Equals(to) || raw < older.MaxSeq - 1000;
+            if (restarted) { buffer.NewSession(); LongestGap = 0; older.MaxSeq = -1; }
+            else if (stale) buffer.Reset();
+            else LongestGap = Math.Max(LongestGap, now - lastPacketTick);
+            current = older;
+            sender = from;
+            older.MaxSeq = Math.Max(older.MaxSeq, raw);
+            lastPacketTick = now;
+            Packets++;
+            Error = null;
+            if (chunksPerPacket == 1) buffer.Push(raw, buf, 8, 8 + JitterBuffer.ChunkBytes);
+            else
+            {
+                buffer.Push(raw, buf, 8, -1);
+                buffer.Push(raw + 1, buf, 8 + JitterBuffer.ChunkBytes, -1);
             }
         }
 
@@ -539,7 +612,13 @@ namespace AudioBridge
                 // New phone, new session, or a long gap: start buffering afresh.
                 buffer.Reset();
                 phone.LastSession = session;
-                if (newSession) { phone.MaxSeq = -1; Changed(phone); }
+                if (newSession)
+                {
+                    phone.MaxSeq = -1;
+                    LongestGap = 0;
+                    buffer.NewSession();
+                    Changed(phone);
+                }
                 current = phone;
             }
             else seq = buffer.Unwrap(raw);
@@ -549,6 +628,7 @@ namespace AudioBridge
                 phone.MaxSeq = raw;
                 // Follows the phone when it moves between Wi-Fi and USB.
                 if (!from.Equals(sender)) sender = from;
+                if (!newSession && cur == phone) LongestGap = Math.Max(LongestGap, now - lastPacketTick);
                 lastPacketTick = now;
             }
             Packets++;
@@ -587,19 +667,11 @@ namespace AudioBridge
             IPEndPoint to = sender;
             Socket s = udp;
             if (p == null || to == null || s == null) return;
-            try { s.SendTo(p.Control.Build(p.LastSession, type, payload), to); }
+            byte[] message = p == older ? Link.Concat(Link.Ascii("PAU" + type), payload)      // "PAUN", "PAUK"
+                                        : p.Control.Build(p.LastSession, type, payload);
+            try { s.SendTo(message, to); }
             catch (SocketException) { }
             catch (ObjectDisposedException) { }
-        }
-
-        /// <summary>Presses a media key on the phone. Sent three times in case one is lost; the phone acts once.</summary>
-        public void SendMediaKey(MediaKey key)
-        {
-            byte[] payload = Link.Concat(Link.Random(4), new byte[] { (byte)key });
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                for (int i = 0; i < 3; i++) { SendControl('M', payload); Thread.Sleep(40); }
-            });
         }
 
         public void Dispose()

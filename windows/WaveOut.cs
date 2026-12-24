@@ -109,7 +109,6 @@ namespace AudioBridge
         private readonly JitterBuffer source;
         private readonly Func<bool> wanted;
         private readonly string deviceName;   // "" = Windows default
-        private readonly Limiter limiter = new Limiter();
         private Thread thread;
         private volatile bool running;
         private volatile bool reopen;
@@ -272,8 +271,6 @@ namespace AudioBridge
             // A bug in the buffer must never kill playback: output one block of silence instead.
             try { source.Pull(samples, BufferFrames); }
             catch { Array.Clear(samples, 0, samples.Length); }
-            // Boosted volume needs headroom; at 100% and below normal music passes untouched.
-            limiter.Process(samples, BufferFrames, source.VolumePercent > 100 ? 0.98f : 1f);
 
             if (FloatOutput)
             {

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark status bar icons on a light background, and the other way round -->
+<resources>
+    <bool name="light_background">false</bool>
+</resources>

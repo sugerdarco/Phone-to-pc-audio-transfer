@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -23,6 +24,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
@@ -49,7 +51,10 @@ public class MainActivity extends Activity {
     private Button startButton;
     private Button findButton;
     private TextView statusText;
+    private LinearLayout savedBox;      // previously connected PCs
+    private TextView tileLink;
 
+    private Store.SavedPc chosenSaved;  // set while connecting to a PC from that list
     private byte[] pcId;                // the PC to stream to, once it was found and paired
     private boolean busy;               // searching or pairing
     private boolean quick;              // started from the Quick Settings tile
@@ -126,6 +131,10 @@ public class MainActivity extends Activity {
         hostRow.addView(findButton);
         root.addView(hostRow, margins(0, 0, 0, dp(4)));
 
+        savedBox = new LinearLayout(this);
+        savedBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(savedBox);
+
         Button usbButton = new Button(this, null, android.R.attr.borderlessButtonStyle);
         usbButton.setText("Use USB cable instead of Wi-Fi…");
         usbButton.setAllCaps(false);
@@ -171,20 +180,6 @@ public class MainActivity extends Activity {
         statusText.setTextSize(15);
         root.addView(statusText, margins(0, dp(16), 0, dp(16)));
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            Button tileButton = new Button(this, null, android.R.attr.borderlessButtonStyle);
-            tileButton.setText("Add a button to Quick Settings…");
-            tileButton.setAllCaps(false);
-            tileButton.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            tileButton.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    addTile();
-                }
-            });
-            root.addView(tileButton, margins(0, 0, 0, dp(16)));
-        }
-
         TextView help = text(
                 "1. Open Audio Bridge on the Windows PC.\n" +
                 "2. Connect both to the same Wi-Fi, or plug in a USB cable and turn on USB tethering " +
@@ -198,7 +193,18 @@ public class MainActivity extends Activity {
         help.setTextSize(13);
         root.addView(help);
 
+        tileLink = quietLink("Add a Quick Settings tile");
+        tileLink.setTextSize(13);
+        tileLink.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                addTile();
+            }
+        });
+        root.addView(tileLink, margins(0, dp(4), 0, 0));
+
         setContentView(scroll);
+        showSavedPcs();
         if (savedInstanceState == null) quickStart(getIntent());
     }
 
@@ -231,16 +237,94 @@ public class MainActivity extends Activity {
                 new java.util.function.Consumer<Integer>() {
                     @Override
                     public void accept(Integer result) {
-                        if (result == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
-                            Toast.makeText(MainActivity.this, "It's already in Quick Settings", Toast.LENGTH_SHORT).show();
+                        if (result == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED
+                                || result == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                            store.setTileAdded(true);
+                            refresh();
                         }
                     }
                 });
     }
 
+    // ---------- previously connected PCs: small rows, tap to connect, menu to forget ----------
+
+    private void showSavedPcs() {
+        savedBox.removeAllViews();
+        List<Store.SavedPc> pcs = store.savedPcs();
+        savedBox.setVisibility(pcs.isEmpty() ? View.GONE : View.VISIBLE);
+        for (int i = 0; i < pcs.size() && i < 4; i++) savedBox.addView(savedRow(pcs.get(i)));
+    }
+
+    private View savedRow(final Store.SavedPc pc) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView name = quietLink(pc.address.isEmpty() ? pc.name : pc.name + "  ·  " + pc.address);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setContentDescription("Connect to " + pc.name);
+        name.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                connectSaved(pc);
+            }
+        });
+        row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView more = quietLink("⋮");
+        more.setGravity(Gravity.CENTER);
+        more.setMinWidth(dp(48));
+        more.setContentDescription("Options for " + pc.name);
+        more.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                PopupMenu menu = new PopupMenu(MainActivity.this, v, Gravity.END);
+                menu.getMenu().add(0, 1, 0, "Connect");
+                menu.getMenu().add(0, 2, 1, "Forget");
+                menu.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
+                    @Override
+                    public boolean onMenuItemClick(MenuItem item) {
+                        if (item.getItemId() == 1) connectSaved(pc);
+                        else askForget(pc);
+                        return true;
+                    }
+                });
+                menu.show();
+            }
+        });
+        row.addView(more);
+        return row;
+    }
+
+    private void connectSaved(Store.SavedPc pc) {
+        if (busy || StreamService.running) return;
+        chosenSaved = pc;
+        hostInput.setText(pc.address);
+        onStartStop();
+    }
+
+    private void askForget(final Store.SavedPc pc) {
+        if (busy || StreamService.running) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Forget " + pc.name + "?")
+                .setMessage("To use it again, you compare the six-digit code once more.")
+                .setPositiveButton("Forget", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        store.forget(pc.id);
+                        if (hostInput.getText().toString().trim().equals(pc.address)) hostInput.setText("");
+                        showSavedPcs();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        showSavedPcs();
         // Puts a volume back that couldn't be restored earlier (other output in use, app was killed).
         if (!StreamService.running) new SpeakerMuter(this, ui).restore();
         ui.post(poll);
@@ -262,6 +346,8 @@ public class MainActivity extends Activity {
         phoneAudio.setEnabled(!running);
         micAudio.setEnabled(!running);
         muteBox.setEnabled(!running);
+        savedBox.setAlpha(running || busy ? 0.4f : 1f);
+        tileLink.setVisibility(Build.VERSION.SDK_INT >= 33 && !store.tileAdded() ? View.VISIBLE : View.GONE);
     }
 
     private void onStartStop() {
@@ -296,6 +382,7 @@ public class MainActivity extends Activity {
             connect();
         } else {
             quick = false;
+            chosenSaved = null;
             Toast.makeText(this, "Audio permission is needed to capture sound", Toast.LENGTH_LONG).show();
         }
     }
@@ -362,7 +449,9 @@ public class MainActivity extends Activity {
         final String typed = hostInput.getText().toString().trim();
         final boolean sameAsLast = !typed.isEmpty() && typed.equals(prefs.getString("host", ""));
         final byte[] last = store.lastPc();
-        setBusy("Looking for the PC…");
+        final Store.SavedPc saved = chosenSaved;
+        chosenSaved = null;
+        setBusy("Looking for " + (saved != null ? saved.name : "the PC") + "…");
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -372,17 +461,37 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {
                 }
                 final InetAddress wanted = address;
-                final List<Link.Found> found = Finder.search(store.phoneId(), wanted, last, 1800);
+                final List<Link.Found> found = Finder.search(store.phoneId(), wanted,
+                        saved != null ? saved.id : typed.isEmpty() ? last : null, 1800);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
                         if (isDestroyed()) return;
                         setBusy(null);
-                        choosePc(typed, wanted, sameAsLast, last, found);
+                        if (saved != null) useSaved(saved, found);
+                        else choosePc(typed, wanted, sameAsLast, last, found);
                     }
                 });
             }
         }, "connect").start();
+    }
+
+    /** Connects to a PC from the list, wherever it is now. */
+    private void useSaved(Store.SavedPc saved, List<Link.Found> found) {
+        for (Link.Found f : found) {
+            if (Arrays.equals(f.pcId, saved.id)) {
+                use(f);
+                return;
+            }
+        }
+        if (saved.address.isEmpty()) {
+            fail(saved.name + " didn't answer. Open Audio Bridge on that PC and try again.");
+            return;
+        }
+        // Not answering right now: start anyway, the stream connects as soon as the PC is there.
+        store.setLastPc(saved.id, saved.name, saved.address);
+        pcId = saved.id;
+        beginCapture();
     }
 
     private void choosePc(String typed, InetAddress wanted, boolean sameAsLast, byte[] last, final List<Link.Found> found) {
@@ -468,6 +577,7 @@ public class MainActivity extends Activity {
                         }
                         setBusy(null);
                         store.setLastPc(f.pcId, f.name, f.address.getHostAddress());
+                        showSavedPcs();
                         pcId = f.pcId;
                         beginCapture();
                     }
@@ -622,6 +732,19 @@ public class MainActivity extends Activity {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextSize(15);
+        return t;
+    }
+
+    /** Tappable text that stays in the background. */
+    private TextView quietLink(String s) {
+        TextView t = text(s);
+        t.setTextSize(14);
+        t.setAlpha(0.6f);
+        t.setMinHeight(dp(44));
+        t.setGravity(Gravity.CENTER_VERTICAL);
+        android.util.TypedValue ripple = new android.util.TypedValue();
+        getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
+        t.setBackgroundResource(ripple.resourceId);
         return t;
     }
 

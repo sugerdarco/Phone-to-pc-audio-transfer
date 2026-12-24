@@ -43,10 +43,10 @@ final class Finder {
     }
 
     /**
-     * Searches for up to ms milliseconds. Returns early when the PC at wantAddress, or the paired PC
-     * wantPc, answers. Either may be null. Results are in order of arrival.
+     * Searches for up to ms milliseconds, also asking address directly. Returns early when the PC
+     * wantPc answers, or if that is null, when any PC at address does. Results are in order of arrival.
      */
-    static List<Link.Found> search(byte[] phoneId, InetAddress wantAddress, byte[] wantPc, int ms) {
+    static List<Link.Found> search(byte[] phoneId, InetAddress address, byte[] wantPc, int ms) {
         Map<InetAddress, Link.Found> found = new LinkedHashMap<>();
         try (DatagramSocket s = new DatagramSocket()) {
             s.setBroadcast(true);
@@ -54,7 +54,7 @@ final class Finder {
             byte[] q = Link.searchQuery(phoneId);
             byte[] buf = new byte[512];
             List<InetAddress> targets = broadcastTargets();
-            if (wantAddress != null) targets.add(0, wantAddress);
+            if (address != null) targets.add(0, address);
             long end = System.nanoTime() + ms * 1000000L;
             int round = 0;
             while (System.nanoTime() < end) {
@@ -72,8 +72,7 @@ final class Finder {
                     Link.Found f = Link.Found.parse(buf, p.getLength(), p.getAddress());
                     if (f == null) continue;
                     found.put(f.address, f);
-                    if (f.address.equals(wantAddress)) break;
-                    if (wantAddress == null && wantPc != null && java.util.Arrays.equals(f.pcId, wantPc)) break;
+                    if (wantPc != null ? java.util.Arrays.equals(f.pcId, wantPc) : f.address.equals(address)) break;
                 } catch (SocketTimeoutException ignored) {
                 }
             }

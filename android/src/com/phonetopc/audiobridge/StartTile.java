@@ -9,7 +9,18 @@ import android.service.quicksettings.TileService;
 /** Quick Settings tile: starts streaming to the last PC, or stops it. */
 public class StartTile extends TileService {
     @Override
+    public void onTileAdded() {
+        new Store(this).setTileAdded(true);
+    }
+
+    @Override
+    public void onTileRemoved() {
+        new Store(this).setTileAdded(false);
+    }
+
+    @Override
     public void onStartListening() {
+        new Store(this).setTileAdded(true);
         show(StreamService.running);
     }
 

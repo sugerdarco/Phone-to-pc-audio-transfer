@@ -29,7 +29,8 @@ Windows treats USB tethering as a new "Public" network and blocks the app there 
 
 ## Everyday use
 
-- **Quick Settings tile:** tap "Add a button to Quick Settings" in the phone app, then start and stop from the notification shade. Android still shows its capture prompt at every start.
+- **Quick Settings tile:** tap "Add a Quick Settings tile" at the bottom of the phone app, then start and stop from the notification shade. Android still shows its capture prompt at every start.
+- **Previously connected PCs** are listed under the address in the phone app: tap one to connect, or use its ⋮ menu to forget it.
 - **Switching between Wi-Fi and USB:** the stream finds the PC again by itself, usually within a few seconds, without a new prompt.
 - **Start with Windows:** tick it in the PC app; it then starts hidden in the tray.
 - **Output device:** if the chosen device is unplugged, the PC plays on the default one and moves back when it returns. With no phone streaming, the sound device is released so the PC can go to sleep.

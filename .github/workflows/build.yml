@@ -48,10 +48,10 @@ jobs:
           cd tools/out
           ./linktest.exe selftest > selftest.txt & SELF=$!
           ./sim.exe 45 5 100 300 > sim.txt & SIM=$!
-          ./linktest.exe serve 47999 40 > serve.txt & SERVE=$!
+          ./linktest.exe serve 47999 50 > serve.txt & SERVE=$!
           sleep 2
           OK=0
-          java -Dfile.encoding=UTF-8 -cp java com.phonetopc.audiobridge.InteropPhone 47999 12 > phone.txt || OK=1
+          java -Dfile.encoding=UTF-8 -cp java com.phonetopc.audiobridge.InteropPhone 47999 16 > phone.txt || OK=1
           wait $SERVE || OK=1
           wait $SELF || OK=1
           wait $SIM || OK=1

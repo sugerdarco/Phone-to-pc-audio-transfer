@@ -3,8 +3,9 @@
 //
 // Audio  phone -> PC   "PAU3" | phoneId 8 | session 8 | seq 4 | AES-128-CTR(chunk[seq] + chunk[seq-8]) 960 | mac 16
 //                      CTR start block = session | seq | 00000000 (big-endian block counter)
+//                "PAU4" is the same with chunk[seq] + chunk[seq+1] and start block session | seq | 01000000
 // Control PC -> phone  "PAC3" | session 8 | counter 8 | type 1 | payload | mac 16
-//                      type K = keep-alive, N = resend request (count 2, seq 4 each), M = media key (id 4, key 1; no longer sent)
+//                      type K = keep-alive, N = resend request (count 2, seq 4 each), L = send PAU4 (1) or PAU3 (0)
 // Search phone -> PC   "PAUD3" | phoneId 8      PC -> phone  "PAUI" | pcId 8 | paired 1 | computer name
 //
 // Pairing (Bluetooth-style numeric comparison: ECDH P-256, the PC commits to its nonce first, both
@@ -142,6 +143,7 @@ namespace AudioBridge
             for (int b = 0; b < Blocks; b++)
             {
                 Array.Copy(packet, 12, counters, b * 16, 12);      // session | seq
+                counters[b * 16 + 12] = (byte)(packet[3] == '4' ? 1 : 0);     // PAU3 and PAU4 must never share a keystream
                 counters[b * 16 + 14] = (byte)(b >> 8);
                 counters[b * 16 + 15] = (byte)b;
             }
@@ -160,10 +162,10 @@ namespace AudioBridge
         }
 
         /// <summary>Builds a packet the way the phone does (used by the test tools).</summary>
-        public byte[] Seal(byte[] phoneId, long session, uint seq, byte[] plain)
+        public byte[] Seal(byte[] phoneId, long session, uint seq, byte[] plain, bool lean)
         {
             var p = new byte[Link.AudioBytes];
-            Link.Ascii("PAU3").CopyTo(p, 0);
+            Link.Ascii(lean ? "PAU4" : "PAU3").CopyTo(p, 0);
             phoneId.CopyTo(p, 4);
             BitConverter.GetBytes(session).CopyTo(p, 12);
             BitConverter.GetBytes(seq).CopyTo(p, 20);

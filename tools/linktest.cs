@@ -121,14 +121,21 @@ sealed class FakePhone : IDisposable
         return b;
     }
 
+    public bool Lean, LeanAllowed = true;
+    public int LeanPackets;
+
     public byte[] Packet(uint seq)
     {
+        if (Lean && OlderVersion == 0) { LeanPackets++; return cipher.Seal(Id, Session, seq, Link.Concat(Tone(seq), Tone(seq + 1)), true); }
         if (OlderVersion == 2) return Link.Concat(Link.Ascii("PAU2"), BitConverter.GetBytes(seq), Tone(seq), Tone((long)seq - 8));
         if (OlderVersion == 1) return Link.Concat(Link.Ascii("PAU1"), BitConverter.GetBytes(seq), Tone(seq * 2), Tone(seq * 2 + 1));
-        return cipher.Seal(Id, Session, seq, Link.Concat(Tone(seq), Tone((long)seq - 8)));
+        return cipher.Seal(Id, Session, seq, Link.Concat(Tone(seq), Tone((long)seq - 8)), false);
     }
 
     public void SendRaw(byte[] p) { udp.Send(p, p.Length, pc); }
+
+    /// <summary>The network stops but the phone keeps capturing. What it sends meanwhile is lost.</summary>
+    public void Pause(double seconds) { Seq += (uint)(seconds * 400); Thread.Sleep((int)(seconds * 1000)); }
 
     public void Stream(double seconds)
     {
@@ -139,6 +146,7 @@ sealed class FakePhone : IDisposable
             while ((Seq - first) * (OlderVersion == 1 ? 5 : 2.5) <= sw.Elapsed.TotalMilliseconds)
             {
                 byte[] p = Packet(Seq++);
+                if (Lean && OlderVersion == 0) Seq++;       // two new chunks in one packet
                 if (rnd.NextDouble() * 100 < Loss) { Dropped++; continue; }
                 SendRaw(p);
                 LastSent = p;
@@ -168,6 +176,7 @@ sealed class FakePhone : IDisposable
             || BitConverter.ToInt64(m, 4) != Session || counter <= lastCounter) { BadControl++; return; }
         lastCounter = counter;
         if (m[20] == 'K') KeepAlives++;
+        if (m[20] == 'L' && LeanAllowed) Lean = m[21] == 1;
         if (m[20] == 'N')
             for (int i = 0; i < BitConverter.ToUInt16(m, 21); i++)
                 if (rnd.NextDouble() * 100 >= Loss) { SendRaw(Packet(BitConverter.ToUInt32(m, 23 + 4 * i))); Resent++; }
@@ -187,7 +196,9 @@ static class LinkTest
     }
 
     /// <summary>Pulls audio in real time like the sound card would.</summary>
-    static Thread Puller(JitterBuffer jb, Func<bool> go, float[] peak)
+    static Thread Puller(JitterBuffer jb, Func<bool> go, float[] peak) { return Puller(jb, go, peak, new long[1]); }
+
+    static Thread Puller(JitterBuffer jb, Func<bool> go, float[] peak, long[] silentBlocks)
     {
         var t = new Thread(delegate()
         {
@@ -197,7 +208,10 @@ static class LinkTest
             {
                 while (sw.Elapsed.TotalMilliseconds < i * 20) Thread.Sleep(1);
                 jb.Pull(buf, 960);
-                foreach (float v in buf) peak[0] = Math.Max(peak[0], Math.Abs(v));
+                float max = 0;
+                foreach (float v in buf) max = Math.Max(max, Math.Abs(v));
+                peak[0] = Math.Max(peak[0], max);
+                if (max < 0.001f) silentBlocks[0]++;
             }
         });
         t.IsBackground = true;
@@ -226,6 +240,7 @@ static class LinkTest
         PairingRequest last = null;
         bool go = true;
         var peak = new float[1];
+        var silent = new long[1];
         var pc = new IPEndPoint(IPAddress.Loopback, port);
         using (var rx = new AudioReceiver(jb, pcId, port))
         using (var phone = new FakePhone(pc, Link.Random(8)))
@@ -306,6 +321,35 @@ static class LinkTest
             phone.Stream(1.0);
             Check(jb.BufferedMs > 240 && jb.BufferedMs < 360 && jb.Jumps == 0, "slow sound device: buffer still " + jb.BufferedMs + " ms");
             saved.LastSession = phone.Session;
+        }
+
+        // Network pauses with the Music setting. A pause shorter than the buffer must not be heard at
+        // all, and after a longer one the music goes on where it stopped.
+        jb = new JitterBuffer();
+        jb.SetTarget(2000, 4000);
+        using (var rx = new AudioReceiver(jb, pcId, port))
+        using (var phone = new FakePhone(pc, saved.Id))
+        {
+            rx.AddPhone(new PairedPhone(saved.Id, saved.Key, saved.Name, 0));
+            rx.Start();
+            phone.SetKey(saved.Key);
+            var pauses = new List<string>();
+            rx.Paused += delegate(string what) { lock (pauses) pauses.Add(what); };
+            silent[0] = 0;
+            Puller(jb, delegate { return go; }, peak, silent);
+            phone.Stream(3.5);
+            long before = silent[0];
+            phone.Pause(1.5);
+            phone.Stream(2.5);
+            Check(jb.Underruns == 0 && silent[0] == before && jb.Concealed == 0, "1.5 s pause with a 2 s buffer isn't heard (silence " + (silent[0] - before) * 20 + " ms, lost " + jb.Concealed + ")");
+            phone.Pause(3.5);
+            phone.Stream(4);
+            Thread.Sleep(1300);             // now the phone itself stops, without skipping any numbers
+            phone.Stream(0.2);
+            lock (pauses) Check(pauses.Count == 3 && pauses[0].Contains("(network)") && pauses[1].Contains("(network)") && pauses[2].Contains("phone stopped"), "log tells network pauses from phone pauses");
+            Check(phone.LeanPackets > 500, "phone switched to half the packets");
+            Check(jb.Underruns == 1 && jb.Concealed == 0 && jb.BufferedMs > 500, "3.5 s pause: one gap of " + (silent[0] - before) * 20 + " ms, nothing lost (" + jb.Concealed + "), buffer " + jb.BufferedMs + " ms");
+            saved.LastSession = Math.Max(saved.LastSession, phone.Session);
         }
 
         // Phone apps from before pairing and encryption still play.
@@ -396,6 +440,7 @@ static class LinkTest
         var jb = new JitterBuffer();
         bool go = true;
         var peak = new float[1];
+        jb.SetTarget(2000, 4000);           // long enough that the phone is told to send half the packets
         using (var rx = new AudioReceiver(jb, Link.Random(8), port))
         {
             rx.Pairing.Requested += delegate(PairingRequest r) { Console.WriteLine("CODE " + r.Code); r.Decision = PairingRequest.Allowed; };
@@ -405,20 +450,22 @@ static class LinkTest
             var sw = Stopwatch.StartNew();
             bool sent = false;
             int best = 0;
-            long maxLost = 0, maxUnder = 0, recovered = 0;
+            long maxLost = 0, maxUnder = 0, recovered = 0, maxResent = 0;
             while (sw.Elapsed.TotalSeconds < seconds)
             {
                 Thread.Sleep(100);
-                if (rx.CurrentPhone == null) { if (sent) break; continue; }     // the phone finished
+                if (rx.CurrentPhone == null) { if (sent && !rx.Streaming) break; continue; }    // the phone finished
                 best = Math.Max(best, jb.BufferedMs);
                 maxLost = Math.Max(maxLost, jb.Concealed);
                 maxUnder = Math.Max(maxUnder, jb.Underruns);
                 recovered = Math.Max(recovered, jb.Recovered);
+                maxResent = Math.Max(maxResent, jb.Resent);
                 if (rx.Packets > 800) sent = true;
             }
             Console.WriteLine("packets {0}, rejected {1}, buffer {2} ms, repaired {3}, lost {4}, peak {5:F3}",
                 rx.Packets, rx.Rejected, best, recovered, maxLost, peak[0]);
-            bool ok = rx.Packets > 1000 && rx.Rejected == 0 && best > 150 && maxLost == 0 && Math.Abs(peak[0] - 6000 / 32768f) < 0.01;
+            Console.WriteLine("resent {0}, dropouts {1}, longest pause {2} ms", maxResent, maxUnder, rx.LongestGap);
+            bool ok = rx.Packets > 1000 && rx.Rejected == 0 && best > 1500 && maxLost == 0 && maxUnder == 0 && maxResent > 300 && rx.LongestGap > 1000 && Math.Abs(peak[0] - 6000 / 32768f) < 0.01;
             Console.WriteLine(ok ? "SERVE PASSED" : "SERVE FAILED");
             go = false;
             return ok ? 0 : 1;

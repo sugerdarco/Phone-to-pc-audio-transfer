@@ -1,5 +1,7 @@
 package com.phonetopc.audiobridge;
 
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.util.Collections;
 import java.util.List;
@@ -33,7 +35,8 @@ public final class InteropPhone {
         }
 
         // Starts with a wrong address: the link must find the PC by itself through searchTargets().
-        PcLink link = new PcLink(InetAddress.getByName("192.0.2.1"), port, pcId, master, phoneId,
+        startBadNetwork(port + 1, port);
+        PcLink link = new PcLink(InetAddress.getByName("192.0.2.1"), port + 1, pcId, master, phoneId,
                 System.currentTimeMillis() << 16, host(pc));
         link.start();
         byte[] chunk = new byte[Link.CHUNK];
@@ -54,6 +57,40 @@ public final class InteropPhone {
         check(link.target().equals(pc), "found the PC at its new address");
         check(answering, "PC keep-alives verified");
         System.out.println("PHONE PASSED");
+    }
+
+    /** Relays between phone and PC but loses 8% of the packets, and everything for 1.3 s after 9 s. */
+    private static void startBadNetwork(final int from, final int to) throws Exception {
+        final DatagramSocket front = new DatagramSocket(from);
+        final DatagramSocket back = new DatagramSocket();
+        final InetAddress local = InetAddress.getByName("127.0.0.1");
+        final java.net.SocketAddress[] phone = new java.net.SocketAddress[1];
+        final long start = System.nanoTime();
+        final java.util.Random rnd = new java.util.Random(4);
+        for (int k = 0; k < 2; k++) {
+            final boolean up = k == 0;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    byte[] b = new byte[2048];
+                    try {
+                        while (true) {
+                            DatagramPacket p = new DatagramPacket(b, b.length);
+                            (up ? front : back).receive(p);
+                            if (up) phone[0] = p.getSocketAddress();
+                            double t = (System.nanoTime() - start) / 1e9;
+                            if (rnd.nextInt(100) < 8 || t > 9 && t < 10.3) continue;
+                            if (up) back.send(new DatagramPacket(b, p.getLength(), local, to));
+                            else front.send(new DatagramPacket(b, p.getLength(), phone[0]));
+                        }
+                    } catch (Exception e) {
+                        System.out.println("relay stopped: " + e);
+                    }
+                }
+            });
+            t.setDaemon(true);
+            t.start();
+        }
     }
 
     private static PcLink.Host host(final InetAddress pc) {

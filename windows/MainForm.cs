@@ -198,6 +198,7 @@ namespace AudioBridge
             receiver = new AudioReceiver(buffer, PcId(), port);
             LoadPhones();
             receiver.PhoneChanged += delegate(PairedPhone p) { OnUi(delegate { SavePhone(p); }); };
+            receiver.Paused += delegate(string what) { OnUi(delegate { LogPause(what); }); };
             receiver.Pairing.Requested += delegate(PairingRequest r) { OnUi(delegate { new PairDialog(r).Show(); }); };
             CreateHandle();                 // so network events can reach this window while it's hidden
             try { receiver.Start(); }
@@ -275,6 +276,19 @@ namespace AudioBridge
             SaveSettings();
         }
 
+        /// <summary>Keeps a short history of long pauses next to the settings, to find out who is to blame.</summary>
+        private void LogPause(string what)
+        {
+            try
+            {
+                string path = Path.Combine(Path.GetDirectoryName(settingsPath), "pauses.log");
+                if (File.Exists(path) && new FileInfo(path).Length > 200000) File.Delete(path);
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + what + Environment.NewLine);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
         // ---- output devices ----
 
         private const string Missing = " (not connected)";
@@ -326,8 +340,7 @@ namespace AudioBridge
         {
             int ms = LatencyMs[latencyBox.SelectedIndex];
             // For music a longer delay costs nothing; the other two are for video, where it would.
-            // 2 s is the most that works: the phone keeps the last 2.5 s for resending.
-            buffer.SetTarget(ms, latencyBox.SelectedIndex == 0 ? 2000 : ms);
+            buffer.SetTarget(ms, latencyBox.SelectedIndex == 0 ? 4000 : ms);
         }
 
         private void RestartPlayer()

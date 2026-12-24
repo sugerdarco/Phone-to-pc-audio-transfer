@@ -26,7 +26,7 @@ final class PcLink {
     }
 
     private static final int REDUNDANCY = 8;        // each packet also carries the chunk from 20 ms earlier
-    private static final int HISTORY = 1024;        // 2.56 s kept for resend requests (power of two)
+    private static final int HISTORY = 4096;        // 10.24 s kept for resend requests (power of two)
     private static final int LOST_AFTER_MS = 2500;  // the PC normally answers every second
     private static final int SEARCH_EVERY_MS = 2000;
 
@@ -42,6 +42,9 @@ final class PcLink {
     private final byte[] plain = new byte[Link.PLAIN];
     private final byte[] packet = new byte[Link.AUDIO];
     private int nextSeq;                            // guarded by history
+    private boolean half;                           // lean: the first of two chunks is waiting in plain
+    private volatile boolean lean;                  // two new chunks per packet, no second copies
+    private volatile boolean leanKnown;             // the PC understands such packets (from build 12 on)
 
     private volatile DatagramSocket socket;
     private volatile InetAddress target;
@@ -118,11 +121,21 @@ final class PcLink {
     void send(byte[] chunk) throws GeneralSecurityException {
         synchronized (history) {
             int seq = nextSeq;
-            System.arraycopy(chunk, 0, plain, 0, Link.CHUNK);
-            System.arraycopy(history[(seq - REDUNDANCY) & (HISTORY - 1)], 0, plain, Link.CHUNK, Link.CHUNK);
             System.arraycopy(chunk, 0, history[seq & (HISTORY - 1)], 0, Link.CHUNK);
-            sealer.seal(seq, plain, packet);
             nextSeq = seq + 1;
+            if (half) {
+                half = false;
+                System.arraycopy(chunk, 0, plain, Link.CHUNK, Link.CHUNK);
+                sealer.seal(seq - 1, plain, true, packet);
+            } else {
+                System.arraycopy(chunk, 0, plain, 0, Link.CHUNK);
+                if (lean) {
+                    half = true;
+                    return;
+                }
+                System.arraycopy(history[(seq - REDUNDANCY) & (HISTORY - 1)], 0, plain, Link.CHUNK, Link.CHUNK);
+                sealer.seal(seq, plain, false, packet);
+            }
         }
         try {
             socket.send(new DatagramPacket(packet, packet.length, target, port));
@@ -174,6 +187,10 @@ final class PcLink {
                 ByteBuffer m = ByteBuffer.wrap(in, 0, n).order(ByteOrder.LITTLE_ENDIAN);
                 int payload = n - Link.MAC - Link.ControlOpener.PAYLOAD;
                 if (type == 'N' && payload >= 2) resend(m, payload);
+                if (type == 'L' && payload >= 1) {
+                    leanKnown = true;
+                    lean = in[Link.ControlOpener.PAYLOAD] == 1;
+                }
                 if (type == 'M' && payload >= 5) {
                     int id = m.getInt(Link.ControlOpener.PAYLOAD);      // the PC sends each press three times
                     if (id != lastKeyId) {
@@ -196,16 +213,21 @@ final class PcLink {
         int count = Math.min(m.getShort(at) & 0xffff, (payload - 2) / 4);
         byte[] p = new byte[Link.PLAIN];
         byte[] out = new byte[Link.AUDIO];
+        int done = -1;                              // last chunk already sent along with the one before
         for (int i = 0; i < count; i++) {
             int seq = m.getInt(at + 2 + 4 * i);
+            if (seq < 0 || seq == done) continue;
+            boolean pair;
             synchronized (history) {
                 int age = nextSeq - 1 - seq;
-                if (seq < 0 || age < 0 || age >= HISTORY - 16) continue;    // too old (or bogus)
+                if (age < 0 || age >= HISTORY - 16) continue;    // too old (or bogus)
+                pair = leanKnown && i + 1 < count && m.getInt(at + 6 + 4 * i) == seq + 1 && age >= 1;
                 System.arraycopy(history[seq & (HISTORY - 1)], 0, p, 0, Link.CHUNK);
-                System.arraycopy(history[(seq - REDUNDANCY) & (HISTORY - 1)], 0, p, Link.CHUNK, Link.CHUNK);
+                System.arraycopy(history[(pair ? seq + 1 : seq - REDUNDANCY) & (HISTORY - 1)], 0, p, Link.CHUNK, Link.CHUNK);
             }
+            if (pair) done = seq + 1;
             try {
-                resendSealer.seal(seq, p, out);
+                resendSealer.seal(seq, p, pair, out);
                 socket.send(new DatagramPacket(out, out.length, target, port));
             } catch (Exception ignored) {
                 // the PC asks again

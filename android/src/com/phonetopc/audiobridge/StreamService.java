@@ -220,7 +220,7 @@ public class StreamService extends Service {
                 long now = System.nanoTime();
                 if (now - lastReport >= 1_000_000_000L) {
                     long kbps = chunks * Link.AUDIO * 8 * 1_000_000L / (now - lastReport);
-                    if (link.answering()) status = "✓ " + pcName + " is playing " + label + "  ·  " + kbps + " kbit/s";
+                    if (link.answering()) status = pcName + " is playing " + label + "  ·  " + kbps + " kbit/s";
                     else if (link.forgotten()) status = pcName + " no longer knows this phone. Tap Stop, then Start, to pair again.";
                     else if (link.networkDown()) status = "No network. Audio continues as soon as Wi-Fi or USB is back.";
                     else status = "Looking for " + pcName + "… Is Audio Bridge open on the PC? " +

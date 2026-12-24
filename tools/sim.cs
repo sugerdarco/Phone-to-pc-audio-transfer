@@ -131,6 +131,17 @@ static class Sim
         Console.WriteLine("  packets dropped by network: {0}, resend requests: {1}", dropped, nackCount);
         Console.WriteLine("  repaired(redundant) {0}, resent {1}, still lost {2}, underruns {3}, jumps {4}",
             jb.Recovered, jb.Resent, jb.Concealed, jb.Underruns, jb.Jumps);
+        // Clicks: a pure tone obeys y[n+1] - 2cos(w)y[n] + y[n-1] = 0, also while its pitch glides slowly.
+        double c2 = 2 * Math.Cos(2 * Math.PI * fIn);
+        int clicks = 0, lastClick = -48000;
+        double worstStep = 0;
+        for (int i = 48000 * 15; i + 1 < output.Count; i++)
+        {
+            double e = Math.Abs(output[i + 1] - c2 * output[i] + output[i - 1]);
+            if (output[i] != 0) worstStep = Math.Max(worstStep, e);
+            if (e > 0.002 && i - lastClick > 4800) { clicks++; lastClick = i; }
+        }
+        Console.WriteLine("  clicks {0} (largest irregular step {1:F5} of full scale)", clicks, worstStep);
         double avgRatio = 0;
         for (int i = ratios.Count / 2; i < ratios.Count; i++) avgRatio += ratios[i];
         avgRatio /= ratios.Count - ratios.Count / 2;

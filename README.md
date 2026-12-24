@@ -34,17 +34,18 @@ Windows treats USB tethering as a new "Public" network and blocks the app there 
 - **Switching between Wi-Fi and USB:** the stream finds the PC again by itself, usually within a few seconds, without a new prompt.
 - **Start with Windows:** tick it in the PC app; it then starts hidden in the tray.
 - **Output device:** if the chosen device is unplugged, the PC plays on the default one and moves back when it returns. With no phone streaming, the sound device is released so the PC can go to sleep.
+- **Finding the cause of drops:** pauses of over a second are listed in `%APPDATA%\AudioBridge\pauses.log`, with whether the network or the phone caused them.
 - **Forget paired phones:** in the tray menu.
 
 ## Audio quality
 
 - The audio is 48 kHz / 16-bit stereo PCM, uncompressed (about 1.5 Mbit/s). By comparison, Bluetooth LDAC is lossy, with a maximum of 990 kbit/s, and SBC is lower still.
-- **No lost audio:** every packet also carries a copy of the audio from 20 ms earlier. Anything still missing is re-requested from the phone, which keeps the last 2.5 s, while there's still time before it plays. The PC window shows the counts: repaired, resent, lost and dropouts.
+- **No lost audio:** every packet also carries a copy of the audio from 20 ms earlier. Anything still missing is re-requested from the phone, which keeps the last 10 s, while there's still time before it plays. The PC window shows the counts: repaired, resent, lost and dropouts.
 - **No clicks from clock drift:** the phone and PC clocks never run at exactly the same speed. Instead of dropping samples, the PC uses a 64-tap windowed-sinc resampler and adjusts speed by at most ±0.05%, which you can't hear.
 - **Clean output:** the PC sends 32-bit float to Windows, from a "Pro Audio" priority thread with a 120 ms device queue.
 - Offline test (`tools/sim.cs`): 5% packet loss, Wi-Fi stalls and ±300 ppm clock drift gave 0 dropouts and a noise floor of about −90 dB (the 16-bit limit).
 - **Mute phone speaker while streaming** keeps the phone's media volume at 0, also after volume keys are pressed or headphones are connected, and restores it when you stop. The PC still gets full volume, because Android captures the audio before the phone's volume is applied.
-- The **Buffer** setting on the PC: **Music, 300 ms** (the default; if the Wi-Fi freezes for longer, it grows by itself up to 2 s, so the same freeze isn't heard twice), Balanced 150 ms, or Low delay 60 ms (for video over USB).
+- The **Buffer** setting on the PC: **Music, 300 ms** (the default; if the Wi-Fi freezes for longer, it grows by itself up to 4 s, so the same freeze isn't heard twice, and the music goes on where it stopped), Balanced 150 ms, or Low delay 60 ms (for video over USB).
 - Apps that opt out of capture stay silent. That includes some DRM video apps and calls. This is an Android restriction.
 
 ## Security

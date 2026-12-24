@@ -115,8 +115,10 @@ final class Link {
             mac = hmac(derive(master, "audio mac", new byte[0], 32));
         }
 
-        /** plain: the chunk of seq followed by the chunk of seq - 8. out: AUDIO bytes. */
-        void seal(int seq, byte[] plain, byte[] out) throws GeneralSecurityException {
+        /** plain: the chunk of seq, then the chunk of seq - 8 or, if lean, of seq + 1. out: AUDIO bytes. */
+        void seal(int seq, byte[] plain, boolean lean, byte[] out) throws GeneralSecurityException {
+            header[3] = (byte) (lean ? '4' : '3');
+            iv[12] = (byte) (lean ? 1 : 0);                 // the two kinds must never share a keystream
             header[20] = (byte) seq;
             header[21] = (byte) (seq >>> 8);
             header[22] = (byte) (seq >>> 16);
